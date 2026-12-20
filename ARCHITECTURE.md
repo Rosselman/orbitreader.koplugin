@@ -612,3 +612,186 @@ Phase 3 turns KOReader's text-selection, existing-highlight, dictionary, and Wik
 - **In-place scroll reuse (`orbit_dict.lua`):** page flips call `scroll_widget:scrollText(d)` and `build(true)` (detaching `self.card` without freeing `scroll_widget`), avoiding MuPDF document churn. Only dict switches, breadcrumb pushes/pops, expand, and close call `freeScrollWidget()` (`unscheduleClearHighlightAndRedraw()` → `free()`).
 - **CSS safety:** `OrbitDict.baseCss` uses `@page { margin: 0; font-family: 'Noto Sans'; }` and strictly `em` / `%` units; per-dictionary `entry.css` is appended after a `/* dict-css */` marker so tests validate our base CSS strictly while preserving dictionary styles verbatim.
 - **Button shim:** `DictPopup.button_table:getButtonById(id)` returns handles backed by `_btn_overrides[id]`, so `vocabbuilder` updates (`setText`, `disable`, `enable`, `enableDisable`, `refresh`) persist on the rendered `Vocab` pill across page flips and refresh cleanly.
+
+---
+
+## 9. In-Book Navigation & List Sheets (ToC, Bookmarks, Search)
+
+`_reference/koreader` already contained all required upstream modules and widgets (`frontend/apps/reader/modules/{readertoc,readerhandmade,readerbookmark,readersearch,readerlink,readerannotation,readerpagemap,readerdogear,readerrolling,readerpaging,readerview}.lua` and `frontend/ui/widget/{menu,bookmarkbrowser,inputdialog,inputtext,buttondialog,keyvaluepage,skimtowidget,eventlistener}.lua`). Upstream KOReader has **no** `frontend/ui/widget/bookmarkdetails.lua` (bookmark details live inside `bookmarkbrowser.lua` using `TextViewer`/`KeyValuePage`) and **no** `frontend/ui/widget/findbox.lua` (match steppers are `ButtonDialog`s inside `readersearch.lua`). Donor list views in `BO/` and `AL/` were already checked out and audited.
+
+Additional prefix used below: `OR/` = `orbitreader.koplugin/`.
+
+---
+
+### 9.1 Shared Paginated List Container (`BO/`, `AL/`)
+
+#### Full-screen `MenuPage` vs tall `16 dp` rounded bottom sheet
+- **Full-screen / scrim `MenuPage`:** Both `BO/bookorbit_menu_page.lua:24-55, 99, 110-113, 162-164` and `AL/aleph_menu_page.lua:26-83, 135-175, 235-237` implement a single `InputContainer` subclass with `covers_fullscreen = true`, switching mode via `backdrop` / `dismiss_outside` (`SCRIM = 0.62`).
+  - `BO/` copies the full `Screen.bb` (~8.5 MB on color E Ink); `AL/`'s `grayBackdrop` converts into `Blitbuffer.TYPE_BB8` (~2 MB). Both free `backdrop_bb` in `onCloseWidget()`.
+  - `AL/`'s `fitScreen()` (`L135-154`) rebuilds full-screen pages on resize/rotation and schedules `close()` on `backdrop` sheets whose captured scrim is stale.
+- **Live-underlay sheets (`covers_fullscreen = false` / `nil`):** `AL/aleph_panel.lua:28-38, 102-115` omits `backdrop_bb` so the live reader page remains visible underneath, repainting `before:combine(now)` via `Theme.dirtyUnder`-style root dirtying when geometry shrinks. Responsive breakpoints in donor sheets:
+  - `BO/bookorbit_list_view.lua:1148-1273` (`LW >= 760` centered popover vs full-width `16 dp` top-rounded sheet).
+  - `BO/bookorbit_book_sheet.lua:273-299` & `AL/aleph_reader_sheet.lua:470-496` (`LW >= 700` centered `520-540 dp` card vs full-width `16 dp` top-rounded sheet — already adopted by `OR/orbit_configsheet.lua:623-626` and `OR/orbit_dict.lua:669-680`).
+  - `AL/aleph_toc.lua:158-200` (tall centered `16 dp` bordered modal panel, `min(sw - 2*mx, px(760))`).
+- **Decision for `orbit_list_ui.lua`:** Tall `16 dp` rounded bottom sheet with **no `backdrop_bb` scrim** (`covers_fullscreen = false`, live reader text peeking above):
+  - **Narrow (`LW < 700`):** full width `sw`, `Theme.RoundedBox` with `top_only = true`, `16 dp` top corner radius, capped at ~`85%` of `sh`, bottom-anchored.
+  - **Wide (`LW >= 700`):** centered bordered `16 dp` floating card (`min(px(560), sw - 2*mx)`, bottom margin `px(24)`), matching `OR/orbit_configsheet.lua:623-626` and `OR/orbit_dict.lua:669-680`.
+  - Avoids 2–8.5 MB scrim copies and stale-scrim rotation failures while staying visually consistent with BookOrbit and OrbitReader's in-book sheets.
+
+#### Discrete variable-height pagination & active-item auto-positioning
+- **Greedy bin-packer (`TextPages.pack`, `BO/bookorbit_text_pages.lua:45-59`; `AL/aleph_text_pages.lua:52-66`):** Packs measured item heights sequentially into `page_h` with `gap`. The `index > first` guard guarantees every page takes at least one item even when an entry exceeds `page_h`; callers clamp probe height to `math.min(h, body_h)` (`BO/bookorbit_text_pages.lua:237`; `AL/aleph_bookmarks.lua:495`).
+- **Two-pass footer pager reservation (`BO/bookorbit_highlight_sheet.lua:27-39, 60-78`; `AL/aleph_toc.lua:121-156`):** Compute pages against `max_body_h` without a pager first; only if `#pages > 1` reserve the `44 dp` pager bar + `8 dp` gap and re-pack/re-window. Keep `body_h` constant across multi-page turns so partial refreshes repaint only `panel_rect` (`BO/bookorbit_menu_page.lua:87-92`; `AL/aleph_toc.lua:206`). Whenever sheet height or position changes (filter switch, collapse/expand, close), call `Theme.dirtyUnder(ui, before:combine(now))` (`OR/orbit_theme.lua:323-331`).
+- **Initial page auto-positioning:**
+  - Uniform rows (`AL/aleph_toc.lua:85-87, 151-154`): `page = math.ceil(active_index / per_page)` clamped to `[1, pages]`.
+  - Variable rows (`AL/aleph_bookmarks.lua:501-505, 659-670, 904-909`): store `want_item` (last entry with `pageno <= current`), then select the page whose `range.first .. range.last` contains `want_item`.
+
+#### Hit-sink scoping, `VerticalGroup`/`HorizontalGroup` hygiene & gestures
+- **Probe isolation:** Measurement probes MUST run with `hits = nil` (or inside a nested collector, `AL/aleph_bookmarks.lua:522`; `BO/bookorbit_board_ui.lua:678-725`) and call `probe:free()` immediately after reading `probe:getSize().h` (mirroring `BO/bookorbit_text_pages.lua:36-41, 237`). Build live rows only for `range.first .. range.last` with a fresh `self.hits = {}`. Never attach hit areas to disabled pager chevrons.
+- **Immutable groups:** KOReader's `VerticalGroup` (`KO/ui/widget/verticalgroup.lua:11-31, 48-55, 67-68`) and `HorizontalGroup` (`KO/ui/widget/horizontalgroup.lua:12-38, 51-56, 74-75`) cache `_size` and `_offsets` on first `:getSize()`. Always assemble children in a plain Lua table and pass them into fresh `:new(children)` trees on every page turn, filter switch, or collapse toggle.
+- **Gestures & keys:**
+  - `west` → `+1`, `east` → `-1` (`BO/bookorbit_text_pages.lua:130-134`; `AL/aleph_toc.lua:251-255`).
+  - `south` inside the bottom sheet → close (avoiding BookOrbit's top-hung `MenuPage` `north`-close quirk at `BO/bookorbit_menu_page.lua:168-172`; cf. `AL/aleph_reader_sheet.lua:707-714`).
+  - Outside tap (outside `panel_rect`) → close + `Theme.dirtyUnder(ui)`.
+  - `Back` closes (or pops internal sub-sheet); `PgFwd`/`PgBack` turn sheet pages (`BO/bookorbit_menu_page.lua:60-66, 174-192`).
+
+---
+
+### 9.2 Table of Contents Lifecycle (`KM/`, `KO/`, `AL/`)
+
+#### Entry paths & lazy `fillToc()` contract
+- **Every external entry funnels into `ui.toc:onShowToc()`** (`KM/readertoc.lua:820-1120`):
+  - Dispatcher `ShowToc` (`KO/dispatcher.lua:209`), ReaderMenu `table_of_contents` (`KM/readertoc.lua:1441-1448`), `toc_alt_toc` (`L1455-1508`), and `OR/orbit_overlay.lua:539-540` (`Contents` pill).
+- **Internal stock re-entry paths:** `showTocDialog()` (`KM/readertoc.lua:1214, 1240, 1257, 1271`) and `searchToc()` (`L1292, 1336`) close `self.toc_menu` and call `self:onShowToc()` again to rebuild the stock menu.
+- **Mandatory lazy `fillToc()`:** `ReaderToc:init()` calls `resetToc()` leaving `self.toc = nil` (`KM/readertoc.lua:55, 104-127`). Always call **`ui.toc:fillToc()`** (`L161-175`), which fetches `document:getToc()` and invokes `validateAndFixToc()` (`L177-317`, computing `toc_depth`, `seq_in_level`, and repairing out-of-order engine page numbers).
+- **Non-existent APIs:** `validateToc`, `isTocValid`, `hasToc`, `toc_empty`, `getHandmadeToc`, and `ui.pagemap:getPageLabel` do **not** exist in KOReader.
+
+#### Item schema, `ui.handmade`, pagemap labels & hidden flows
+- **`ui.toc.toc[i]` fields:** `title`, `page` (1-based), `depth` (1-based), `xpointer` (CRE string; `nil` on PDF), `seq_in_level`, optional `fixed_page`/`orig_page`. Stock `onShowToc()` injects `index`, `indent`, `text`, `mandatory`, `state` (`KM/readertoc.lua:880-893, 1122-1168`). **Never mutate `ui.toc.toc[i]`** — project into read-only entry tables (`AL/aleph_toc.lua:78-88`), cleaning titles via `ui.toc:cleanUpTocTitle(title, true)` (`KM/readertoc.lua:92-98`) + `\n` → `" "`.
+- **`ui.handmade` integration:** `ReaderHandMade:setupToc()` (`KM/readerhandmade.lua:357-374`) shadows `self.document.getToc` on the document instance and emits `UpdateToc`. **`ui.toc.toc` therefore already includes handmade chapters after `fillToc()`.** Use `ui.toc:getTitle()` (`KM/readertoc.lua:69-78`) / `ui.handmade:isHandmadeTocEnabled()` (`KM/readerhandmade.lua:94-96`) for header badges.
+- **Page display:**
+  - If `ui.pagemap and ui.pagemap:wantsPageLabels()` (`KM/readerpagemap.lua:331-333`), call `ui.pagemap:getXPointerPageLabel(item.xpointer or ui.document:getPageXPointer(item.page), true)` (`L360-363`; avoids `AL/aleph_toc.lua:68`'s dead `getPageLabel` call).
+  - Else if `document:hasHiddenFlows()`, format via `getPageFlow` / `getPageNumberInFlow` (`"[p]flow"` for `flow > 0`, `KM/readertoc.lua:1134-1166`).
+  - Else display `item.page`.
+- **Hierarchical chapter lengths:** Compute read-only with a `prev_by_depth` stack matching `completeTocWithChapterLengths()` (`KM/readertoc.lua:319-347`), since stock only populates `item.chapter_length` when stock `onShowToc` executes.
+
+#### Hierarchy, collapse/expand & active chapter resolution
+- Stock defaults to `collapse_depth = 2` (`KM/readertoc.lua:33, 880-893`) and auto-expands ancestors with `expandParentNode(idx)` (`L791-806`), with no expand/collapse-all. `AL/aleph_toc.lua:38, 86, 99` is flat-only (`MAX_DEPTH = 4`, `px(16)` indent).
+- **`orbit_toc` design:** Collapsible parent rows (`toc[i+1].depth > toc[i].depth`) with dedicated disclosure chevron hit areas + a header **Expand all / Collapse all** chip when `max_depth > 1`, starting collapsed at depth `>= 2` with the active chapter's ancestors auto-expanded.
+- **Active chapter resolution:** `ui.toc:getTocIndexByPage(pos)` (`KM/readertoc.lua:384-445`). Pass `ui.rolling and ui.rolling.xpointer or ui:getCurrentPage()` for sub-page CRE accuracy via `getAccurateTocIndexByXPointer()` (safer than `ui.toc.pageno`, which can be `nil` before the first `PageUpdate`).
+
+#### Exact jump contract, BiDi cleanup & `OrbitOverlay` `↩ Return to p. N` sync
+- Stock jump (`KM/readertoc.lua:954-960`): close menu (`BD.resetInvert()` if `BD.invert()` ran at `L822-824`), call `ui.link:addCurrentLocationToStack()` (`KM/readerlink.lua:792-796`), then dispatch `GotoXPointer(item.xpointer, item.xpointer)` when `item.xpointer` exists, else `GotoPage(item.page)`.
+- **Double-push avoidance (`OR/main.lua:277-286, 314-355`):** `OrbitReader:setOriginIfNeeded()` already calls `ui.link:addCurrentLocationToStack(location)`, and `goToOrigin()` pops by reference (`stack[#stack] == o.location`). Furthermore, `onPageUpdate` / `onPosUpdate` wipes `self.origin` unless `self._navigating == true`. Therefore, inside `UIManager:nextTick` after closing `orbit_toc`:
+  1. If `plugin and not plugin.origin`, call `plugin:setOriginIfNeeded()`; else call `ui.link:addCurrentLocationToStack()`.
+  2. Wrap `GotoXPointer(item.xpointer, item.xpointer)` / `GotoPage(item.page)` with `plugin._navigating = true ... plugin._navigating = false`.
+
+#### Instance hook choice on `ui.toc` & Aleph pitfalls
+- Shadow **`ui.toc.onShowToc`** strictly at the instance level (saving `rawget`, owner-checked restore, `pcall` fallback).
+- **Stock re-entry hijack trap (missed by `AL/aleph_toc.lua:268-282`):** Pass through to stock `onShowToc` whenever `ui.toc.search_string ~= nil` OR `stock_session == true`. When `"Stock…"` opens stock ToC, wrap `toc_menu.close_callback` so `stock_session` clears on `UIManager:nextTick` only if no new stock `toc_menu` opened on that tick (keeping `showTocDialog` and `searchToc` rebuilds inside stock cleanly).
+
+---
+
+### 9.3 Bookmarks & Annotations Browser + BookOrbit Dogear Sync (`KM/`, `KO/`, `BO/`, `AL/`)
+
+#### BookOrbit two-way dogear sync contract (`BO/bookorbit_bookmarks.lua`, `BO/bookorbit_sidecar.lua`)
+- Gated on `annotation_sync` + capability `"bookmarkSync"` (`BO/bookorbit_bookmarks.lua:40-52`); endpoints `POST /koreader/plugin/bookmarks/exchange` and `/exchange-ack` (`BO/bookorbit_api.lua:663-669`).
+- Eligibility (`BO/bookorbit_sidecar.lua:93-95, 199-221`; `BO/bookorbit_bookmarks.lua:90-92`):
+  `a.drawer == nil and isDeviceDatetime(a.datetime) and type(a.page) == "string" and a.page ~= ""`.
+- **Trap 1 — CRE vs PDF dogears:** CRE (`ui.rolling`) stores a string XPointer in `a.page` (syncs). PDF/paging (`ui.paging`) stores an integer page number in `a.page` (`KM/readerbookmark.lua:361-365, 558-560`), which `normalizeBookmarks` silently drops (`BO/bookorbit_sidecar.lua:196-198`; `BO/bookorbit_bookmarks.lua:446-449`).
+- **Trap 2 — Dogear rename/note field (`a.note` vs `a.text`):**
+  - Device → Server (`BO/bookorbit_sidecar.lua:205-212`) uploads `datetime`, `datetimeUpdated`, `pos = truncate(a.page, 4000)`, `pageno`, `chapter` (500B), and **`note` (500B cap vs 5000B for highlight notes at `L158`)**. **`a.text` is NOT uploaded.**
+  - Server → Device `applyTitleFields` (`BO/bookorbit_bookmarks.lua:144-153`) sets `item.text = T(_("in %1"), chapter)` and `item.note = (title ~= chapter) and title or nil`.
+  - **Contract:** Renaming a dogear MUST write `item.note` (never `item.text`), leave `item.datetime`, `item.page`, and `doc_settings["bookorbit_exchanged_at"]` untouched (`BO/bookorbit_sidecar.lua:33-84`), and stamp `datetime_updated` via `AnnotationsModified`.
+- Identity key: `md5(datetime .. "|" .. pos)` (`BO/bookorbit_bookmarks.lua:79-88`). DJB2 `bookmarkHash` + order-independent `bm_signature` (`BO/bookorbit_sidecar.lua:182-220`) hashes `note` and `chapter`; `exchangeBook` always uploads the full set in 50-item chunks (`BO/bookorbit_bookmarks.lua:8-13, 36, 323-367`).
+- **Trap 3 — Sidecar-synced web dogears lack `chapter` & `text`:** `applySidecar` (`BO/bookorbit_bookmarks.lua:225-273`) writes `chapter = nil, text = nil` + `annotations_externally_modified = true`, and `updateAnnotations` (`KM/readerannotation.lua:346-370`) does not backfill `chapter`. Display MUST fall back to `pcall(ui.toc.getTocTitleByPage, ui.toc, item.page)` without mutating `item`.
+
+#### Unified `ui.annotation.annotations` schema & CRE vs PDF differences
+- Single sorted array (`KM/readerannotation.lua:11, 63-80, 120-138, 397-458`); on the same page, dogears sort before highlights (`L419, 454`).
+- **Exact type classification (`KO/ui/widget/bookmarkbrowser.lua:92-99, 696-727`; `KM/readerannotation.lua:564-575`):**
+  - `drawer == nil` → `"bookmark"` (even when `note ~= nil`!)
+  - `drawer ~= nil and note ~= nil` → `"note"`
+  - `drawer ~= nil and note == nil` → `"highlight"`
+  - Avoid `AL/aleph_bookmarks.lua:93-99, 234, 412`'s bug, which calls a non-existent `bm.getBookmarkType`, misclassifies noted dogears as `"note"`, and suppresses dogear notes.
+- **CRE vs PDF fields:** `page` (CRE: XPointer string; PDF: integer page), `pos0`/`pos1` (CRE: XPointers, `pos0 == page`; PDF: `{page, x, y, zoom, rotation}` tables; `nil` on dogear), `pboxes`/`ext` (PDF), `epubcfi` (CRE).
+- **Live page display & invalid XPointers:** Prefer `ui.bookmark:getBookmarkPageString(item.page)` (`KM/readerbookmark.lua:592-608`, handling pagemap labels and hidden flows) guarded by `pcall` and `document:isXPointerInDocument(item.page)` on CRE (`KM/readerannotation.lua:384-395`; `KM/readerrolling.lua:1475-1486`), falling back to `item.pageref or item.pageno or "?"` (cached values update lazily on `onSaveSettings`/`onCloseDocument`, `KM/readerannotation.lua:232-248, 346-353`).
+- **Exact jump dispatch (`KO/ui/widget/bookmarkbrowser.lua:2239-2257`; `KM/readerbookmark.lua:508-514`):** Close sheet, record origin (`setOriginIfNeeded` or `addCurrentLocationToStack`) + `plugin._navigating = true`, then call **`ui.bookmark:gotoBookmark(anno.page, anno.pos0)`** (emits `GotoXPointer(page, pos0)` on CRE for margin marker, `GotoPage(page, pos0)` on PDF for zoomed viewport pan at `KM/readerpaging.lua:1144-1161`).
+
+#### Safe in-sheet mutations per item type
+
+| Mutation | Highlight / Highlight+Note (`drawer ~= nil`) | Dogear Bookmark (`drawer == nil`) |
+|---|---|---|
+| **Edit note / rename** | `ui.bookmark:setBookmarkNote(idx)` (`KM/readerbookmark.lua:637-639`) drops the 4th `note_updated_callback` arg. For immediate in-sheet refresh, use an `InputDialog` replicating `BookmarkBrowser:editBookmarkNote` (`KO/ui/widget/bookmarkbrowser.lua:2050-2163`): set `anno.note` (`nil` if `""`), call **`ui.highlight:writePdfAnnotation("content", anno, value or "")`** (triggers `BookOrbitNoteStamp`, `BO/bookorbit_note_stamp.lua:22-26`), emit `AnnotationsModified` (with `nb_highlights_added = ±1, nb_notes_added = ∓1` on type flip, else `{ anno }`), dirty `ui.dialog` if `note_mark`. | Replicate via `InputDialog`: set `anno.note` (`nil` if `""`, ≤ 500B), emit `Event:new("AnnotationsModified", { anno })` (stamps `datetime_updated`), leave `anno.text`/`page`/`datetime` untouched. **Never** pass `is_new_note = true` (Cancel deletes item at `KO/ui/widget/bookmarkbrowser.lua:2088-2091`). |
+| **Recolor / restyle** | Mutate `anno.color` / `anno.drawer`, call **`ui.highlight:applyHighlightChanges(anno)`** (`KM/readerhighlight.lua:2456-2466`). | Disabled / N/A (`drawer == nil`). |
+| **Delete** | Call **`ui.bookmark:removeItem(anno, idx)`** (`KM/readerbookmark.lua:437-444`). | Call **`ui.bookmark:removeItem(anno, idx)`** (`L437-444`). **Trap 4 (KOReader plain-dogear delete quirk):** `removeItemByIndex` (`L446-454`) has `if item.note ... elseif item.drawer ...` with **no `else`**, omitting `AnnotationsModified` for plain dogears, and `ReaderDogear:onSetDogearVisibility` (`KM/readerdogear.lua:125-128`) does not dirty the screen. Emit `Event:new("AnnotationsModified", { anno, index_modified = -idx })` when `not anno.drawer and not anno.note`, and dirty `ui.view.dogear:getRefreshRegion()` / `Theme.dirtyUnder(ui)` when on the current page. |
+| **Create dogear** | — | Call **`ui.bookmark:onToggleBookmark()`** (`KM/readerbookmark.lua:340-387`), noting `bookmark_prompt` (`L382-384`) and keeping `dogear_visible` synced. |
+
+- **Live index invalidation:** Store the `anno` table reference on each row and re-resolve its live index in `ui.annotation.annotations` by pointer identity before every mutation (protecting against deletes and async `BookOrbitBookmarks.applyLive` / `BookOrbitAnnotations.applyLive`, `BO/main.lua:560-592, 1134`).
+
+#### Instance hook choice on `ui.bookmark`
+- Shadow **`ui.bookmark.onShowBookmark`** purely at the instance level (`KM/readerbookmark.lua:60-65`; `KO/dispatcher.lua:213, 477`; `KO/ui/widget/skimtowidget.lua:277-280`; `OR/orbit_overlay.lua:546-547`).
+- Leave `setBookmarkNote`, `showBookmarkDetails`, `onSearchBookmark`, and `BookOrbitNoteStamp` unhooked. Store browser filter/sort exclusively in `orbitreader.lua` (never `G_reader_settings`, avoiding `AL/aleph_bookmarks.lua:918-938` class patching and dead `nativeState` fields). Provide a `"Stock…"` escape hatch for bulk-select, PDF embedded-annotation import, and `.annotations.lua` export (`KO/ui/widget/bookmarkbrowser.lua:808-984, 1285-1315`).
+
+---
+
+### 9.4 In-Book Full-Text Search & Floating Match Stepper (`KM/`, `KO/`, `AL/`)
+
+#### Entry points & routing
+- `ui.search` (`KO/apps/reader/readerui.lua:410-414`): Dispatcher `ShowFulltextSearchInput` → `onShowFulltextSearchInput` (`KM/readersearch.lua:295`), `ShowFindAllResults` → `onShowFindAllResults` (`L784`), `GoToStartPage` → `onGoToStartPage` (`L1141`). (`onShowSearch` does **not** exist on `ReaderSearch`.)
+- Callers: `OR/orbit_overlay.lua:526-527` (`Search` pill) → `ui.search:onShowFulltextSearchInput()`; `OR/orbit_highlight.lua:830-837` and `OR/orbit_dict.lua:1005-1011` → `hl:onHighlightSearch()` (`KM/readerhighlight.lua:2400-2412`) / `ui.search:searchText(text)` (`KM/readersearch.lua:240-247`).
+- **Default `searchText` behavior:** When `fulltext_search_find_all` is off (KOReader default), stock `searchText` runs `searchCallback(0, text)` (incremental forward stepper) rather than `findAllText`.
+
+#### Query input (`InputDialog`) reuse vs direct-phrase launch
+- Stock `onShowFulltextSearchInput` (`KM/readersearch.lua:295-411`) owns `InputDialog`, `VirtualKeyboard`, Android IME (`Device:startTextInput` / `stopTextInput`, `KO/ui/widget/inputtext.lua:152, 579-581, 769-777, 1027`), physical keyboards, NFC normalization (`L266`), `checkRegex` + SRELL errors (`L99-110, 270-280`), `check_button_case`, `whole_words`, and CRE-only `Ignore diacritics` / `Regex` checkboxes (`L336-406`).
+- **Invariant:** Never call `searchCallback(reverse, nil)` unless `self.check_button_case` and `self.input_dialog` exist (`KM/readersearch.lua:267`).
+- **Decision:** Leave `ui.search.onShowFulltextSearchInput` **unhooked** so blank search and editing the query pill reuse KOReader's full `InputDialog` + IME stack. Provide a 1-tap **`Aa`** case-sensitivity pill in the results sheet header that flips `rs.case_insensitive` and re-runs `Trapper:wrap(function() rs:findAllText(rs.last_search_text) end)` directly (busting `last_search_hash` without touching `check_button_case`).
+
+#### Engine execution & CRE vs PDF/Kopt result schemas
+- **`findAllText(search_text)` (`KM/readersearch.lua:749-782`):** Runs `ui.document:findAllText(search_text, case_insensitive, nb_context_words, max_hits=5000, use_regex, search_flags)` inside `Trapper:dismissableRunInSubprocess` with `last_search_hash` caching (`L759-761`). Whole-word adds `0x1000` on CRE or wraps spaces on PDF (`L752-757`).
+- **Raw `findall_results[i]` schema (`KM/readersearch.lua:793-815, 968-981`):**
+  - `start`: CRE string XPointer vs PDF 1-indexed page number.
+  - `["end"]`: CRE string XPointer vs PDF `nil`.
+  - `boxes`: CRE `nil` vs PDF array of native doc rects (transform via `document:nativeToPageRectTransform(page, box)`).
+  - Context fields: `prev_text`, `matched_word_prefix`, `matched_text`, `matched_word_suffix`, `next_text`.
+  - **Do NOT depend on `item.idx` / `item.text` / `item.mandatory`** (injected lazily only by stock `onShowFindAllResults` / `Menu:updateItems`, `KO/ui/widget/menu.lua:1107`); read raw fields and track 1-based Lua array indices.
+- **Incremental `search()` (`KM/readersearch.lua:431-495, 676-747`):** Returns `res.page` + page-rect array on PDF (assigned to `view.highlight.temp[res.page]`, jumped via 0-indexed `onGotoLink({ page = res.page - 1 })`) vs `{ start, ["end"] }` XPointer array on CRE.
+
+#### Two stock floating on-page match steppers & cleanup contract
+- **Find-all stepper (`gotoResultsItem`, `KM/readersearch.lua:957-1139`):** Local centered `ButtonDialog` (not stored on `self`).
+  - CRE jump (`L962-974`): call `onGotoXPointer(item.start)` (single arg, no `marker_xp` flash) *before* `document:getTextFromXPointers(item.start, item["end"], true)`.
+  - PDF jump (`L975-984`): **`skim_mode = true; ui.paging:enterSkimMode()`**, `nativeToPageRectTransform`, 0-indexed `onGotoLink({ page = page - 1 }, not save_loc)`, and 1-indexed `view.highlight.temp[page] = boxes`. (`AL/aleph_search.lua:436-443` omits `enterSkimMode` / `exitSkimMode`, breaking zoomed/reflowed PDFs.)
+- **Incremental stepper (`onShowSearchDialog`, `KM/readersearch.lua:413-673`):** Stored at `self.search_dialog` (`ButtonDialog`), stepping via `searchFromStart` / `searchNext` / `searchFromEnd` / `onGoToStartPage` plus zoomed PDF `paging:onGotoViewRel(±1, true)`.
+- **Cleanup (`restorePageView`, `KM/readersearch.lua:1151-1159`):** Both wire `tap_close_callback` → `restorePageView()`, which runs `ui.highlight:clear()` (clears `view.highlight.temp` and CRE selection unconditionally even when `hold_pos == nil`, `KM/readerhighlight.lua:965-981`), `ui.paging:exitSkimMode()`, and dirties `self.dialog`.
+
+#### Instance hook choice on `ui.search`
+- Shadow **four** methods strictly on the **`ui.search` instance** (preserving `rawget`, `pcall` fallback, zero `ReaderSearch` class or `ReaderLink` patching):
+  1. `ui.search.onShowFindAllResults` → BookOrbit results sheet (query pill → stock `InputDialog`, `Aa` live case toggle, `All · Current chapter` filter pills, bolded raw-field context snippets, chapter/page metadata, `↺ Start page`, `Stock…`; preserves empty-cache fallback & `showErrorNotification`).
+  2. `ui.search.gotoResultsItem` → Orbit bottom-docked floating match stepper (`covers_fullscreen = false`, `‹ i / N › · Results · ↺ · ✕`; pass-through outside gestures/keys to `ui`; full CRE `getTextFromXPointers` & PDF `skim_mode` + `nativeToPageRectTransform` + 0-indexed `onGotoLink` parity; `restorePageView()` + `Theme.dirtyUnder(ui)` on close).
+  3. `ui.search.onShowSearchDialog` → Orbit bottom-docked incremental stepper (`|◁ ‹ query › ▷| ↺ ✕`, stored on `rs.search_dialog`, full `restorePageView()` cleanup).
+  4. `ui.search.searchText` → direct phrase search from `OrbitHighlight`/`OrbitDict` runs `rs.ui.highlight:clear(); rs:searchCallback(nil, text)` (find-all-first so selected-word searches land in the results sheet with hit counts).
+- Leave `onShowFulltextSearchInput`, `findAllText`, `search`, `searchCallback`, `onGoToStartPage`, `restorePageView`, and `showErrorNotification` unhooked so 100% of search execution, `Trapper` cancellation, caching, and IME stay native.
+
+---
+
+### 9.5 Proposed Phase 4B Module Design, Gear Toggles & Smoke-Suite Invariants
+
+| Module | Interface | Hooked Instance Methods |
+|---|---|---|
+| `orbit_list_ui.lua` | `OrbitList.Sheet`, `.packPages`, `.buildHeader`, `.buildPager`, `.buildEmpty` | *(shared UI primitive, no hooks)* |
+| `orbit_toc.lua` | `OrbitToc.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.close(ui)` | `ui.toc.onShowToc` |
+| `orbit_bookmarks.lua` | `OrbitBookmarks.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.close(ui)` | `ui.bookmark.onShowBookmark` |
+| `orbit_search.lua` | `OrbitSearch.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.close(ui)` | `ui.search.{ onShowFindAllResults, gotoResultsItem, onShowSearchDialog, searchText }` |
+
+- **`main.lua` Gear toggles (stored in `orbitreader.lua`, never `G_reader_settings`):** `toc_sheet = true`, `bookmarks_sheet = true`, `search_sheet = true`, wired into `onReaderReady`, `onSetDimensions`, `onCloseDocument`, `onCloseWidget`, `onSettingChanged`, and closing any active floating search stepper when `OrbitOverlay` opens. `OrbitOverlay` (`Contents`/`Bookmarks`/`Search`), `OrbitHighlight` (`Search`), and `OrbitDict` (`Search`) already invoke `ui.toc:onShowToc`, `ui.bookmark:onShowBookmark`, `ui.search:onShowFulltextSearchInput`, and `ui.search:searchText` directly.
+- **New `tests/smoke.lua` invariants to enforce before Phase 4B code:**
+  1. **List container & probe hygiene:** variable-height `packPages` oversized-row safety; probe measurement adds zero hits to `sheet.hits` and frees every probe (`TextBoxWidget` alloc == free); zero `VerticalGroup`/`HorizontalGroup` mutation after `:getSize()` across page flips, filter switches, and ToC collapse/expand; `south` dismiss & `west`/`east` page turns; `Theme.dirtyUnder(ui)` on height shrink/close.
+  2. **ToC invariants:** lazy `fillToc()` called when `ui.toc.toc == nil`; `ui.toc.toc[i]` strictly unmutated; handmade ToC chapters via `document.getToc` shadow visible; active-chapter ancestor auto-expansion + initial page auto-position; single push (no double-push) to `ui.link.location_stack` + `plugin.origin` preserved across `GotoXPointer`/`GotoPage`; `"Stock…"` session bypass allows `showTocDialog`/`searchToc` re-entries when `ui.toc.search_string ~= nil` or `stock_session` is active; `BD.resetInvert()` parity.
+  3. **Bookmarks & BookOrbit dogear sync invariants:** exact classification (`drawer == nil and note ~= nil` → `"bookmark"` with rendered note); dogear rename writes `item.note` (never `item.text`), bumps `datetime_updated` via `AnnotationsModified`, preserves `item.datetime`/`item.page`/`doc_settings["bookorbit_exchanged_at"]`; highlight note edit invokes `writePdfAnnotation("content", ...)` hitting `BookOrbitNoteStamp`; highlight recolor calls `applyHighlightChanges`; plain dogear delete emits `AnnotationsModified` and dirties dogear region; sidecar-synced web dogear (`chapter == nil, text == nil`) falls back to `getTocTitleByPage` without mutating `item`; live pointer-identity index re-resolution survives external `annotations` shifts while open; `gotoBookmark(anno.page, anno.pos0)` passes both args on CRE & PDF.
+  4. **Full-text search & floating stepper invariants:** raw `findall_results[i]` rendering without `item.idx`/`item.text`; header `Aa` toggle flips `case_insensitive` and busts `last_search_hash` via `Trapper:wrap(findAllText)` without touching `check_button_case`; CRE jump calls single-arg `onGotoXPointer(item.start)` before `getTextFromXPointers(start, end, true)`; PDF jump calls `enterSkimMode()`, transforms `item.boxes` via `nativeToPageRectTransform`, passes 0-indexed `page - 1` to `onGotoLink` and 1-indexed `page` to `view.highlight.temp[page]`; stepper close / `onCloseDocument` / `OrbitOverlay` open calls `restorePageView()` (exiting `skim_mode` & clearing temp highlight) and `Theme.dirtyUnder(ui)`; `searchText` skips `InputDialog` while blank/edit delegates to stock `onShowFulltextSearchInput`.
+  5. **Instance-hook reversibility:** disabling each toggle and `onCloseWidget()` restores exact `rawget` slots on `ui.toc`, `ui.bookmark`, `ui.search` with `gsettings_writes == 0`.
+
+#### Phase 4B implementation notes
+- **Icons:** added 3 stroke SVGs (`chevron-down`, `skip-back`, `skip-forward`) in `orbitreader.koplugin/icons/` using explicit `stroke="#000000"` and `fill="none"`.
+- **Uniform vs packed pagination (`orbit_list_ui.lua`):** `packUniform` slices ToC and Search in $O(1)$ with zero probe widgets; `packPages` uses BookOrbit's two-pass greedy bin-packer for Bookmarks, requiring probes to run with `hits = nil` and call `probe:free()` immediately. Multi-page sheets wrap their rows in a fixed-height `TopBox` so page turns dirty only `card_rect` (`"partial"`), while geometry changes dirty `prev_rect:combine(new_rect)` via `Theme.dirtyUnder`.
+- **Stock ToC re-entry guard (`orbit_toc.lua`):** wraps `toc_menu.close_callback` on `"Stock…"` handoff to schedule `stock_session = false` after `0.1s` (cancelled if `showTocDialog`/`searchToc` immediately re-enters `onShowToc`), keeping stock rebuilds inside stock until the user genuinely closes ToC.
+- **Dogear rename & IME teardown (`orbit_bookmarks.lua`):** `InputDialog` Save and Cancel both call `dlg:onClose()` before `UIManager:close(dlg)`. Dogear renames truncate UTF-8 safely to `<= 500` bytes into `item.note` only; highlight note edits invoke `writePdfAnnotation("content", ...)` and emit accurate `nb_highlights_added`/`nb_notes_added` deltas on type flip; plain dogear deletes emit `AnnotationsModified` and dirty `ui.view.dogear:getRefreshRegion()`.
+- **Raw search snippets (`orbit_search.lua`):** builds 2-line context snippets directly from raw `findall_results[i]` fields using `TextBoxWidget.PTF_HEADER` / `PTF_BOLD_START` / `PTF_BOLD_END` (zero HTML tags, zero `ScrollHtmlWidget`), and keeps `Aa` live in place even when flipping case yields 0 hits.

@@ -277,7 +277,7 @@ local powerd = {
 local Device = {
     screen = Screen,
     input = {
-        group = { Back = { "Back" } },
+        group = { Back = { "Back" }, PgFwd = { "RPgFwd" }, PgBack = { "RPgBack" } },
         setClipboardText = function(t) rec("clipboard", t) end,
         inhibitInputUntil = function(_, v) rec("inhibit_input", v) end,
     },
@@ -427,6 +427,259 @@ local Translator_stub = {
 
 local html_stats = { allocs = 0, frees = 0, active = {} }
 local text_stats = { allocs = 0, frees = 0, active = {} }
+local textbox_stats = { allocs = 0, frees = 0, active = {} }
+local bidi_depth = 0
+local last_input_dialog = nil
+
+local TextBoxWidget = Widget:extend{
+    PTF_HEADER = "\u{FFF1}",
+    PTF_BOLD_START = "\u{FFF2}",
+    PTF_BOLD_END = "\u{FFF3}",
+}
+function TextBoxWidget:init()
+    assert(type(self.text) == "string", "TextBoxWidget requires string text")
+    assert(type(self.width) == "number" and self.width > 0, "TextBoxWidget requires width > 0")
+    assert(type(self.face) == "table" and type(self.face.size) == "number",
+        "TextBoxWidget requires face with numeric size")
+    textbox_stats.allocs = textbox_stats.allocs + 1
+    textbox_stats.active[self] = true
+    local line_h = math.max(18, math.ceil((self.face.size or 13) * 1.4))
+    local chars_per_line = math.max(12, math.floor(self.width / 8))
+    local clean = self.text:gsub("[\u{FFF1}\u{FFF2}\u{FFF3}]", "")
+    local lines = 0
+    for part in (clean .. "\n"):gmatch("([^\n]*)\n") do
+        lines = lines + math.max(1, math.ceil(#part / chars_per_line))
+    end
+    local natural_h = math.max(line_h, lines * line_h)
+    self._h = self.height and math.min(natural_h, self.height) or natural_h
+end
+function TextBoxWidget:getSize() return Geom:new{ w = self.width, h = self._h } end
+function TextBoxWidget:paintTo(bb, x, y)
+    assert(not self._freed, "painted freed TextBoxWidget")
+    self.dimen = Geom:new{ x = x, y = y, w = self.width, h = self._h }
+    rec("textbox_paint", self.text, self.bgcolor)
+end
+function TextBoxWidget:free()
+    assert(not self._freed, "TextBoxWidget double free")
+    self._freed = true
+    textbox_stats.frees = textbox_stats.frees + 1
+    textbox_stats.active[self] = nil
+end
+
+local InputDialog = Widget:extend{}
+function InputDialog:init()
+    self._text = self.input or ""
+    self._closed_ime = false
+    last_input_dialog = self
+    rec("input_dialog_open", self.title, self._text)
+end
+function InputDialog:getInputText() return self._text end
+function InputDialog:setInputText(s) self._text = s end
+function InputDialog:onShowKeyboard() rec("vk_show") end
+function InputDialog:onClose()
+    self._closed_ime = true
+    rec("ime_close", self)
+end
+function InputDialog:clickButton(label_or_id)
+    for _, row in ipairs(self.buttons or {}) do
+        for _, b in ipairs(row) do
+            if b.id == label_or_id or b.text == label_or_id then
+                if b.callback then b.callback() end
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local Notification = Widget:extend{
+    init = function(self) rec("notification", self.text) end,
+}
+
+local Trapper = {
+    defer = false,
+    _pending = {},
+}
+function Trapper:wrap(fn)
+    if not self.defer then return fn() end
+    local co = coroutine.create(fn)
+    local ok, yielded = coroutine.resume(co)
+    if not ok then error(yielded, 0) end
+    if coroutine.status(co) == "suspended" then
+        table.insert(self._pending, { co = co, fn = yielded })
+    end
+end
+function Trapper:dismissableRunInSubprocess(fn, info)
+    if not self.defer then
+        local res = fn()
+        return true, res
+    end
+    return coroutine.yield(fn)
+end
+function Trapper.resumeAll()
+    while #Trapper._pending > 0 do
+        local entry = table.remove(Trapper._pending, 1)
+        local res = entry.fn()
+        local ok, yielded = coroutine.resume(entry.co, true, res)
+        if not ok then error(yielded, 0) end
+        if coroutine.status(entry.co) == "suspended" then
+            table.insert(Trapper._pending, { co = entry.co, fn = yielded })
+        end
+    end
+end
+
+local ReaderToc = Widget:extend{}
+function ReaderToc:fillToc()
+    if self.toc then return end
+    rec("toc_fill")
+    self.toc = self.ui.document:getToc()
+end
+function ReaderToc:getTitle()
+    if self.ui.handmade and self.ui.handmade.isHandmadeTocEnabled and self.ui.handmade:isHandmadeTocEnabled() then
+        return "Table of contents (handmade)"
+    end
+    return "Table of contents"
+end
+function ReaderToc:cleanUpTocTitle(title, replace_empty)
+    local t = tostring(title or ""):gsub("\13", "")
+    if replace_empty and t:match("^%s*$") then return "\u{2013}" end
+    return t
+end
+function ReaderToc:getTocIndexByPage(pn_or_xp)
+    self:fillToc()
+    if not self.toc or #self.toc == 0 then return nil end
+    local pn = pn_or_xp
+    if type(pn_or_xp) == "string" and self.ui.document.getPageFromXPointer then
+        pn = self.ui.document:getPageFromXPointer(pn_or_xp)
+    end
+    if type(pn) ~= "number" then return nil end
+    local best
+    for i, v in ipairs(self.toc) do
+        if v.page == pn then return i end
+        if v.page < pn then best = i end
+    end
+    return best
+end
+function ReaderToc:onShowToc()
+    rec("showtoc", self.search_string)
+    local m = {
+        close_callback = function() rec("stock_toc_close") end,
+    }
+    self.toc_menu = m
+    return true
+end
+
+local ReaderBookmark = Widget:extend{}
+function ReaderBookmark:isPageBookmarked() return self.ui.bookmarked == true end
+function ReaderBookmark:onToggleBookmark()
+    self.ui.bookmarked = not self.ui.bookmarked
+    rec("togglebookmark")
+end
+function ReaderBookmark:removeItemByIndex(idx)
+    local item = table.remove(self.ui.annotation.annotations, idx)
+    if not item then return nil end
+    -- Exact KOReader quirk: plain dogears (not item.note and not item.drawer) emit NO AnnotationsModified.
+    if item.note then
+        self.ui:handleEvent(Event:new("AnnotationsModified", { item, index_modified = -idx }))
+    elseif item.drawer then
+        self.ui:handleEvent(Event:new("AnnotationsModified", { item, index_modified = -idx }))
+    end
+    return item
+end
+function ReaderBookmark:removeItem(item, idx)
+    if item.drawer then
+        self.ui.highlight:deleteHighlight(idx)
+    else
+        self:removeItemByIndex(idx)
+        if self.setDogearVisibility then self:setDogearVisibility(self.ui:getCurrentPage()) end
+    end
+end
+function ReaderBookmark:setDogearVisibility(pg) rec("set_dogear_vis", pg) end
+function ReaderBookmark:getBookmarkPageNumber(item)
+    if self.ui.paging then return item.page end
+    if type(item.page) == "string" and self.ui.document.getPageFromXPointer then
+        return self.ui.document:getPageFromXPointer(item.page)
+    end
+    return item.pageno
+end
+function ReaderBookmark:getBookmarkPageString(page)
+    if self.ui.rolling and type(page) == "string" then
+        if self.ui.pagemap and self.ui.pagemap:wantsPageLabels() then
+            return self.ui.pagemap:getXPointerPageLabel(page, true)
+        end
+        return tostring(self.ui.document:getPageFromXPointer(page) or "?")
+    end
+    return tostring(page or "?")
+end
+function ReaderBookmark:gotoBookmark(page, pos0)
+    rec("goto_bookmark", page, pos0)
+    if self.ui.rolling then
+        self.ui:handleEvent(Event:new("GotoXPointer", page, pos0))
+    else
+        self.ui:handleEvent(Event:new("GotoPage", page, pos0))
+    end
+end
+function ReaderBookmark:onShowBookmark() rec("showbookmarks") end
+
+local ReaderSearch = Widget:extend{
+    default_search_type = { flags = 0x00FF, regex = false },
+    current_search_type = { flags = 0x00FF, regex = false },
+    case_insensitive = true,
+    whole_words = false,
+    findall_nb_context_words = 5,
+    findall_max_hits = 5000,
+    max_hits = 2048,
+}
+function ReaderSearch:searchText(text) rec("search_text", text) end
+function ReaderSearch:onShowFulltextSearchInput(q) rec("search_input", q) end
+function ReaderSearch:findAllText(search_text)
+    local flags = (self.current_search_type and self.current_search_type.flags) or 0x00FF
+    local use_regex = self.current_search_type and self.current_search_type.regex or false
+    local hash = tostring(self.last_search_text or "") .. tostring(self.case_insensitive)
+        .. tostring(self.whole_words) .. tostring(flags) .. tostring(use_regex)
+    local not_cached = self.last_search_hash ~= hash
+    rec("find_all_text", search_text, self.case_insensitive, not_cached)
+    if not_cached then
+        local completed, res = Trapper:dismissableRunInSubprocess(function()
+            return self.ui.document:findAllText(search_text, self.case_insensitive,
+                self.findall_nb_context_words, self.findall_max_hits, use_regex, flags)
+        end)
+        if not completed then return end
+        self.last_search_hash = hash
+        self.findall_results = res
+        self.findall_results_item_index = nil
+    end
+    if self.findall_results then
+        self:onShowFindAllResults(not_cached)
+    else
+        UIManager:show(Notification:new{ text = "No results in the document" })
+    end
+end
+function ReaderSearch:onShowFindAllResults(nc) rec("stock_findall", nc) end
+function ReaderSearch:gotoResultsItem(idx, save_loc) rec("stock_goto_result", idx, save_loc) end
+function ReaderSearch:onShowSearchDialog(text, dir) rec("stock_search_dialog", text, dir) end
+function ReaderSearch:search(pattern, origin, _st, ci)
+    rec("inc_search", pattern, origin, self._expect_back_results, ci)
+    if self.ui.document.findText then
+        return self.ui.document:findText(pattern, origin, self._expect_back_results and 1 or 0, ci)
+    end
+    return nil
+end
+function ReaderSearch:searchFromStart(p, _, st, ci) self._expect_back_results = false; return self:search(p, -1, st, ci) end
+function ReaderSearch:searchFromEnd(p, _, st, ci) self._expect_back_results = true; return self:search(p, -1, st, ci) end
+function ReaderSearch:searchFromCurrent(p, dir, st, ci) self._expect_back_results = (dir == 1); return self:search(p, 0, st, ci) end
+function ReaderSearch:searchNext(p, dir, st, ci) self._expect_back_results = (dir == 1); return self:search(p, 1, st, ci) end
+function ReaderSearch:onGoToStartPage() rec("go_start_page", self.start_page) end
+function ReaderSearch:restorePageView()
+    self.ui.highlight:clear()
+    if self.skim_mode then
+        self.skim_mode = nil
+        if self.ui.paging and self.ui.paging.exitSkimMode then self.ui.paging:exitSkimMode() end
+    end
+    UIManager:setDirty(self.dialog, "ui")
+    rec("restore_page_view")
+end
+function ReaderSearch:showErrorNotification(n) rec("show_error_notif", n) end
 
 local ScrollHtmlWidget = Widget:extend{}
 function ScrollHtmlWidget:init()
@@ -637,7 +890,10 @@ function ReaderHighlight:clear(clear_id)
     if clear_id and clear_id ~= self.clear_id then return false end
     self.clear_id = nil
     self.is_word_selection = false
-    -- Exact stock guard: no-ops when hold_pos is nil!
+    -- Exact stock order (KM/readerhighlight.lua:965-981): clear view.highlight.temp
+    -- unconditionally before checking self.hold_pos!
+    if self.view and self.view.highlight then self.view.highlight.temp = {} end
+    -- Exact stock guard: no-ops the rest when hold_pos is nil!
     if self.hold_pos then
         self.hold_pos = nil
         self.selected_text = nil
@@ -746,6 +1002,8 @@ local stubs = {
     ["ui/widget/horizontalgroup"] = HorizontalGroup, ["ui/widget/verticalgroup"] = VerticalGroup,
     ["ui/widget/horizontalspan"] = HorizontalSpan, ["ui/widget/verticalspan"] = VerticalSpan,
     ["ui/widget/textwidget"] = TextWidget, ["ui/widget/iconwidget"] = IconWidget,
+    ["ui/widget/textboxwidget"] = TextBoxWidget, ["ui/widget/inputdialog"] = InputDialog,
+    ["ui/widget/notification"] = Notification, ["ui/trapper"] = Trapper,
     ["ui/widget/scrollhtmlwidget"] = ScrollHtmlWidget, ["ui/widget/scrolltextwidget"] = ScrollTextWidget,
     ["ui/widget/dictquicklookup"] = DictQuickLookup,
     ["ui/widget/infomessage"] = Widget:extend{ init = function(self) rec("info", self.text) end },
@@ -755,7 +1013,14 @@ local stubs = {
     ["apps/reader/modules/readerhighlight"] = ReaderHighlight,
     ["apps/reader/modules/readerdictionary"] = ReaderDictionary,
     ["apps/reader/modules/readerwikipedia"] = ReaderWikipedia,
-    ["ui/bidi"] = { mirroredUILayout = function() return false end },
+    ["apps/reader/modules/readertoc"] = ReaderToc,
+    ["apps/reader/modules/readerbookmark"] = ReaderBookmark,
+    ["apps/reader/modules/readersearch"] = ReaderSearch,
+    ["ui/bidi"] = {
+        mirroredUILayout = function() return false end,
+        invert = function() bidi_depth = bidi_depth + 1; rec("bidi_invert", bidi_depth) end,
+        resetInvert = function() bidi_depth = bidi_depth - 1; rec("bidi_reset", bidi_depth) end,
+    },
     ["ui/network/manager"] = { isWifiOn = function() return true end },
     ["datastorage"] = { getSettingsDir = function() return "/tmp" end },
     ["luasettings"] = LuaSettings,
@@ -916,42 +1181,67 @@ local function makeUI(o)
     o = o or {}
     local ui = { _zones = {}, events = {}, current = 10, total = 200, handlers = {} }
     ui.touch_zone_dg = DepGraph()
+    ui.doc_settings = {
+        data = { bookorbit_exchanged_at = "2026-12-19 12:00:00" },
+        readSetting = function(self, k) return self.data[k] end,
+        saveSetting = function(self, k, v) self.data[k] = v end,
+        isTrue = function(self, k) return self.data[k] == true end,
+    }
     ui.document = {
         file = "/books/A Book.epub",
         configurable = { font_size = 22, word_spacing = {95,75}, status_line = 0, font_gamma = 25,
                          embedded_css = 0, embedded_fonts = 0, h_page_margins = {15,15} },
         getPageCount = function() return ui.total end,
         getCurrentPage = function() return ui.current end,
-        getPageFromXPointer = function(_, xp) return tonumber(xp:match("(%d+)")) end,
+        getXPointer = function() return "/body/p" .. ui.current end,
+        getPageFromXPointer = function(_, xp) return tonumber(tostring(xp):match("(%d+)")) end,
+        getPageXPointer = function(_, pg) return "/body/p" .. tostring(pg) end,
+        isXPointerInDocument = function(_, xp) return xp ~= "/body/invalid" end,
         extendXPointersToSentenceSegment = function(_, p0, p1)
             return { pos0 = tostring(p0) .. ":ext", pos1 = tostring(p1) .. ":ext", text = "Extended sentence." }
         end,
         getScreenBoxesFromPositions = function() return { { x = 100, y = 300, w = 400, h = 30 } } end,
         getEPubCFIRangeFromXPointers = function() return "epubcfi(/6/2)" end,
+        getTextFromXPointers = function(_, s, e, hl) rec("get_text_xpointers", s, e, hl) end,
+        nativeToPageRectTransform = function(_, page, box)
+            rec("native_to_page", page, box.x, box.y)
+            return { x = box.x * 2, y = box.y * 2, w = box.w * 2, h = box.h * 2 }
+        end,
+        getToc = function() return {} end,
+        findAllText = function(_, text, ci) return nil end,
     }
     ui.doc_props = { display_title = "A Book" }
-    ui.rolling = {}
+    ui.rolling = not o.paging and {
+        xpointer = "/body/p10",
+        onGotoXPointer = function(_, xp, marker)
+            rec("rolling_goto_xp", xp, marker)
+            local p = tonumber(tostring(xp):match("(%d+)"))
+            if p then ui.current = p end
+        end,
+    } or nil
+    ui.paging = o.paging and {
+        current_page = 10,
+        skim_mode = false,
+        enterSkimMode = function(self) self.skim_mode = true; rec("enter_skim") end,
+        exitSkimMode = function(self) self.skim_mode = false; rec("exit_skim") end,
+        onGotoPage = function(self, pg) self.current_page = pg; ui.current = pg; rec("paging_goto", pg) end,
+        onGotoViewRel = function(_, d, only_pan) return false end,
+    } or nil
     function ui:getCurrentPage() return self.current end
-    ui.toc = {
-        toc = {},
-        getTocTitleByPage = function(_, p) return "Chapter " .. (math.floor((p - 1) / 40) + 1) end,
+    ui.toc = ReaderToc:new{
+        ui = ui,
+        toc = nil,
+        getTocTitleByPage = function(_, p)
+            local pn = type(p) == "number" and p or (tonumber(tostring(p):match("(%d+)")) or 1)
+            return "Chapter " .. (math.floor((pn - 1) / 40) + 1)
+        end,
         getTocTicksFlattened = function() return { 1, 41, 81, 121, 161 } end,
         getPreviousChapter = function(_, p) local c = math.floor((p - 1) / 40) * 40 + 1; if c >= p then c = c - 40 end; return c >= 1 and c or nil end,
         getNextChapter = function(_, p) local n = math.floor((p - 1) / 40) * 40 + 41; return n <= 200 and n or nil end,
         getChapterPagesLeft = function(_, p) return 40 - ((p - 1) % 40) - 1 end,
-        onShowToc = function() rec("showtoc") end,
     }
     ui.bookmarked = false
-    ui.bookmark = {
-        isPageBookmarked = function() return ui.bookmarked end,
-        onToggleBookmark = function() ui.bookmarked = not ui.bookmarked; rec("togglebookmark") end,
-        onShowBookmark = function() rec("showbookmarks") end,
-        removeItemByIndex = function(_, idx)
-            local item = table.remove(ui.annotation.annotations, idx)
-            if item then ui:handleEvent(Event:new("AnnotationsModified", { item, index_modified = -idx })) end
-            return item
-        end,
-    }
+    ui.bookmark = ReaderBookmark:new{ ui = ui }
     ui.annotation = {
         annotations = {},
         addItem = function(self, item)
@@ -959,26 +1249,44 @@ local function makeUI(o)
             table.insert(self.annotations, item)
             return #self.annotations
         end,
+        getPageRef = function(_, _s, pageno) return pageno end,
         onAnnotationsModified = function(_, items)
             if items and items[1] and (items.index_modified == nil or items.modify_datetime) then
                 items[1].datetime_updated = nextStamp()
             end
         end,
     }
-    ui.search = {
-        onShowFulltextSearchInput = function() rec("search") end,
-        searchText = function(_, t) rec("search_text", t) end,
-    }
+    ui.search = ReaderSearch:new{ ui = ui, dialog = ui }
     ui.link = { location_stack = {} }
     function ui.link:getCurrentLocation() return { xpointer = "/body/p" .. ui.current } end
-    function ui.link:addCurrentLocationToStack(loc) table.insert(self.location_stack, loc) end
+    function ui.link:addCurrentLocationToStack(loc)
+        table.insert(self.location_stack, loc or self:getCurrentLocation())
+    end
+    function ui.link:popFromLocationStack()
+        rec("pop_loc_stack")
+        return table.remove(self.location_stack)
+    end
+    function ui.link:onGotoLink(link, neglect)
+        if link and link.page ~= nil then
+            assert(link.page >= 0, "onGotoLink page must be 0-indexed")
+            ui.current = link.page + 1
+            if ui.paging then ui.paging.current_page = ui.current end
+        elseif link and link.xpointer then
+            local p = tonumber(tostring(link.xpointer):match("(%d+)"))
+            if p then ui.current = p end
+        end
+        rec("goto_link", link, neglect)
+    end
     ui.view = { footer = makeFooter(), footer_visible = true,
-        highlight = { saved_drawer = "lighten", saved_color = "yellow", visible_boxes = {} },
+        state = { page = 10 },
+        highlight = { saved_drawer = "lighten", saved_color = "yellow", visible_boxes = {}, temp = {} },
+        dogear = { getRefreshRegion = function() return Geom:new{ x = 980, y = 0, w = 92, h = 92 } end },
         pageToScreenTransform = function(_, _, box)
             if not box or box.offscreen then return nil end
             return { x = box.x + 10, y = box.y + 20, w = box.w, h = box.h }
         end,
     }
+    ui.search.view = ui.view
     ui.view.footer.view = ui.view
     ui.view.footer.ui = ui
     ui.highlight = ReaderHighlight:new{
@@ -1062,7 +1370,13 @@ local function makeUI(o)
         local name, a = ev.name, ev.args
         if name == "GotoPage" then
             self.current = a[1]
+            if self.paging then self.paging.current_page = a[1] end
             if self.plugin then self.plugin:onPageUpdate(a[1]) end
+        elseif name == "GotoXPointer" then
+            local p = tonumber(tostring(a[1]):match("(%d+)"))
+            if p then self.current = p end
+            if self.rolling then self.rolling.xpointer = a[1] end
+            if self.plugin then self.plugin:onPageUpdate(self.current) end
         elseif name == "RestoreBookLocation" then
             self.current = tonumber(a[1].xpointer:match("(%d+)$"))
             if self.plugin then self.plugin:onPageUpdate(self.current) end
@@ -1103,6 +1417,11 @@ local function reset()
     Screen.night_mode = false
     html_stats.allocs, html_stats.frees, html_stats.active = 0, 0, {}
     text_stats.allocs, text_stats.frees, text_stats.active = 0, 0, {}
+    textbox_stats.allocs, textbox_stats.frees, textbox_stats.active = 0, 0, {}
+    Trapper.defer = false
+    Trapper._pending = {}
+    bidi_depth = 0
+    last_input_dialog = nil
     DictQuickLookup.window_list = {}
 end
 
@@ -2186,6 +2505,489 @@ test("Dict: Wikipedia interception, image bb/hi_bb cleanup, Stock escape & dual 
     eq(gsettings_writes, 0)
 end)
 
+-- ------------------------------------------------------------- Phase 4B
+local OrbitList = require("orbit_list_ui")
+local OrbitToc = require("orbit_toc")
+local OrbitBookmarks = require("orbit_bookmarks")
+local OrbitSearch = require("orbit_search")
+
+local function tapSheetHit(widget, kind, pred)
+    for _, h in ipairs(widget.hits or {}) do
+        if h.action and h.action.kind == kind and (not pred or pred(h.action)) and h.dimen then
+            local pos = { x = h.dimen.x + math.floor(h.dimen.w / 2), y = h.dimen.y + math.floor(h.dimen.h / 2) }
+            widget:onTap(nil, { pos = pos })
+            return true
+        end
+    end
+    return false
+end
+
+local function activeTextBoxCount()
+    local n = 0
+    for _ in pairs(textbox_stats.active) do n = n + 1 end
+    return n
+end
+
+local function assertSnapshotEq(a, b, msg)
+    for k, v in pairs(a) do
+        if b[k] ~= v then error((msg or "table mutated") .. " key=" .. tostring(k) .. ": " .. tostring(v) .. " vs " .. tostring(b[k]), 2) end
+    end
+    for k, v in pairs(b) do
+        if a[k] ~= v then error((msg or "table gained key") .. " key=" .. tostring(k), 2) end
+    end
+end
+
+test("ListUI: packUniform 5000 items O(1), packPages oversized safety, gestures, zero probe leaks", function()
+    reset()
+    -- Uniform 5000 items allocates zero TextBoxWidgets.
+    local plan_u = OrbitList.packUniform(5000, 800, 80, 6, 52)
+    eq(textbox_stats.allocs, 0, "uniform uses zero probes")
+    truthy(plan_u.has_pager and plan_u.page_count > 500)
+    local f, l = OrbitList.pageRange(plan_u, 1)
+    eq(f, 1); truthy(l >= 8 and l <= 10)
+    eq(OrbitList.pageForIndex(plan_u, plan_u.per_page + 1), 2)
+
+    -- Variable packPages handles oversized single item without dropping or looping.
+    local plan_p = OrbitList.packPages(3, 200, 10, 52, function(i)
+        return (i == 2) and 999 or 80
+    end)
+    eq(plan_p.has_pager, true)
+    eq(plan_p.page_count, 3)
+    eq(plan_p.pages[2].first, 2); eq(plan_p.pages[2].last, 2)
+
+    -- Sheet gestures & keys: west/east/PgFwd/PgBack turn pages, south/Back close, dirtyUnder fires on close.
+    local ui = makeUI()
+    local items = {}
+    for i = 1, 5 do items[i] = "row " .. i end
+    local s = OrbitList.Sheet:new{
+        ui = ui, palette = Theme.palette(), title = "Demo", mode = "packed", row_gap = 8,
+        count_fn = function() return #items end,
+        measure_row_fn = function(_s, i, inner)
+            local tb = TextBoxWidget:new{ text = items[i], face = Theme.face(14), width = inner, for_measurement_only = true }
+            local h = (i == 1) and 1400 or tb:getSize().h
+            tb:free()
+            return h
+        end,
+        build_row_fn = function(_s, i, inner, hits)
+            local tb = TextBoxWidget:new{ text = items[i], face = Theme.face(14), width = inner }
+            return Theme.hit(tb, { kind = "row", i = i }, hits)
+        end,
+    }
+    UIManager:show(s)
+    s:paintTo(newBB(), 0, 0)
+    eq(s.page_idx, 1)
+    s:onSwipe(nil, { direction = "west", pos = { x = 500, y = 1000 } })
+    eq(s.page_idx, 2)
+    s:onSwipe(nil, { direction = "east", pos = { x = 500, y = 1000 } })
+    eq(s.page_idx, 1)
+    s:onPageNext()
+    eq(s.page_idx, 2)
+    s:onPagePrev()
+    eq(s.page_idx, 1)
+    clearLog()
+    s:onSwipe(nil, { direction = "south", pos = { x = s.card_rect.x + 20, y = s.card_rect.y + 20 } })
+    truthy(not UIManager:isWidgetShown(s), "south swipe closes sheet")
+    truthy(count("dirty") >= 1, "close dirtied reader under sheet")
+    eq(textbox_stats.allocs, textbox_stats.frees, "all probe and row TextBoxWidgets freed")
+    eq(activeTextBoxCount(), 0)
+end)
+
+test("ToC: lazy fillToc, handmade shadow, unmutated raw entries, collapse/expand, single push, stock bypass, BiDi", function()
+    reset()
+    local ui = makeUI()
+    local raw_toc = {
+        { title = "Part I\nIntro", page = 1, depth = 1, xpointer = "/body/p1" },
+        { title = "Ch 1", page = 5, depth = 2, xpointer = "/body/p5" },
+        { title = "Ch 2", page = 10, depth = 2, xpointer = "/body/p10" },
+        { title = "Part II", page = 50, depth = 1, xpointer = "/body/p50" },
+        { title = "Ch 3", page = 60, depth = 2, xpointer = "/body/p60" },
+    }
+    -- Snapshot before opening to assert zero in-place mutation of ui.toc.toc[i].
+    local snapshots = {}
+    for i, e in ipairs(raw_toc) do
+        local c = {}; for k, v in pairs(e) do c[k] = v end; snapshots[i] = c
+    end
+    -- Simulate ReaderHandMade shadowing document.getToc.
+    ui.handmade = { isHandmadeTocEnabled = function() return true end }
+    ui.document.getToc = function() return raw_toc end
+    ui.view.shouldInvertBiDiLayoutMirroring = function() return true end
+    ui.current = 10
+    ui.rolling.xpointer = "/body/p10"
+
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+    truthy(OrbitToc.isEnabled(ui))
+    eq(ui.toc.toc, nil, "toc starts nil before lazy fillToc")
+
+    ui.toc:onShowToc()
+    eq(count("toc_fill"), 1, "fillToc called lazily")
+    eq(bidi_depth, 1, "BiDi inverted on open")
+    local s = OrbitToc.current(ui)
+    truthy(s and UIManager:isWidgetShown(s))
+    truthy(s.title:find("handmade", 1, true), "handmade badge preserved via getTitle")
+    s:paintTo(newBB(), 0, 0)
+
+    -- Verify active chapter (Ch 2, depth 2) ancestor Part I was auto-expanded, Part II stays collapsed.
+    local jump_titles = {}
+    for _, h in ipairs(s.hits) do
+        if h.action and h.action.kind == "jump" then table.insert(jump_titles, h.action.entry.title) end
+    end
+    eq(#jump_titles, 4, "Part I + Ch 1 + Ch 2 + Part II visible; Ch 3 collapsed")
+
+    -- Toggle Part II branch via its chevron pill.
+    truthy(tapSheetHit(s, "toggle_branch", function(a) return a.raw_idx == 4 end))
+    s:paintTo(newBB(), 0, 0)
+    -- Expand/Collapse all toggles cleanly.
+    truthy(tapSheetHit(s, "toggle_all"))
+    s:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(s, "toggle_all"))
+    s:paintTo(newBB(), 0, 0)
+
+    -- Raw ui.toc.toc[i] remained untouched.
+    for i, snap in ipairs(snapshots) do
+        assertSnapshotEq(ui.toc.toc[i], snap, "raw toc entry " .. i)
+    end
+
+    -- Jump performs single location_stack push and preserves plugin.origin.
+    truthy(tapSheetHit(s, "jump", function(a) return a.entry.page == 50 end))
+    eq(bidi_depth, 0, "BiDi reset on close")
+    eq(ui.current, 50)
+    eq(#ui.link.location_stack, 1, "single location_stack push (no double push)")
+    truthy(plugin.origin ~= nil and plugin.origin.page == 10, "OrbitOverlay origin recorded")
+
+    -- Stock… escape hatch survives showTocDialog/searchToc re-entry until genuine close.
+    ui.toc:onShowToc()
+    s = OrbitToc.current(ui); s:paintTo(newBB(), 0, 0)
+    clearLog()
+    truthy(tapSheetHit(s, "stock"))
+    eq(count("showtoc"), 1, "opened stock ToC")
+    -- Simulate internal showTocDialog rebuild: close_callback() then immediate onShowToc().
+    ui.toc.toc_menu.close_callback()
+    ui.toc:onShowToc()
+    eq(OrbitToc.current(ui), nil, "re-entry stayed in stock")
+    eq(count("showtoc"), 2)
+    -- Genuine close clears stock_session after scheduled delay.
+    ui.toc.toc_menu.close_callback()
+    UIManager:runScheduled()
+    ui.toc:onShowToc()
+    truthy(OrbitToc.current(ui) ~= nil, "returned to OrbitToc after stock closed")
+    OrbitToc.close(ui)
+
+    -- Disable restores exact rawget slot.
+    plugin:setSetting("toc_sheet", false); plugin:onSettingChanged("toc_sheet")
+    eq(rawget(ui.toc, "onShowToc"), nil)
+    eq(gsettings_writes, 0)
+end)
+
+test("Bookmarks: 5 shapes, exact dogear classification, sidecar fallback, note/rename/recolor/delete & pointer survival", function()
+    reset()
+    color_screen = true
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+
+    local a_hl = { drawer = "lighten", color = "yellow", text = "Plain highlight",
+                   page = "/body/p10", pos0 = "/body/p10", pos1 = "/body/p11",
+                   chapter = "Chapter 1", datetime = "2026-12-20 08:00:00" }
+    local a_note = { drawer = "lighten", color = "blue", text = "Noted highlight", note = "My margin note",
+                     page = "/body/p20", pos0 = "/body/p20", pos1 = "/body/p21",
+                     chapter = "Chapter 1", datetime = "2026-12-20 08:01:00" }
+    local a_dg_plain = { drawer = nil, text = "in Chapter 1",
+                         page = "/body/p10", pageno = 10, chapter = "Chapter 1",
+                         datetime = "2026-12-20 08:02:00" }
+    local a_dg_noted = { drawer = nil, text = "in Chapter 2", note = "Custom title",
+                         page = "/body/p45", pageno = 45, chapter = "Chapter 2",
+                         datetime = "2026-12-20 08:03:00" }
+    local a_dg_web = { drawer = nil, chapter = nil, text = nil,
+                       page = "/body/div[2]", pageno = 80,
+                       datetime = "2026-12-20 08:04:00" }
+    ui.annotation.annotations = { a_hl, a_note, a_dg_plain, a_dg_noted, a_dg_web }
+    local exchanged_before = ui.doc_settings.data.bookorbit_exchanged_at
+
+    -- Exact classification check: noted dogear is "bookmark", NOT "note".
+    eq(OrbitBookmarks.classify(a_hl), "highlight")
+    eq(OrbitBookmarks.classify(a_note), "note")
+    eq(OrbitBookmarks.classify(a_dg_plain), "bookmark")
+    eq(OrbitBookmarks.classify(a_dg_noted), "bookmark")
+    eq(OrbitBookmarks.classify(a_dg_web), "bookmark")
+
+    ui.bookmark:onShowBookmark()
+    local s = OrbitBookmarks.current(ui)
+    truthy(s and UIManager:isWidgetShown(s))
+    s:paintTo(newBB(), 0, 0)
+    -- Sidecar web dogear fallback did not mutate item.chapter or item.text.
+    eq(a_dg_web.chapter, nil, "sidecar web dogear chapter stayed nil")
+    eq(a_dg_web.text, nil, "sidecar web dogear text stayed nil")
+
+    -- Shift annotations array externally while sheet is open; pointer-identity lookup must still hit right item.
+    local injected = { drawer = "lighten", color = "green", text = "Async synced", page = "/body/p5", pos0 = "/body/p5", datetime = "2026-12-20 09:00:00" }
+    table.insert(ui.annotation.annotations, 1, injected)
+
+    -- Rename noted dogear: writes item.note <= 500B, preserves text/page/datetime/bookorbit_exchanged_at, closes IME before UIManager:close.
+    local orig_close = UIManager.close
+    local ime_checked = false
+    UIManager.close = function(self, w)
+        if w == last_input_dialog then
+            assert(w._closed_ime == true, "InputDialog:onClose() must run before UIManager:close(dlg)")
+            ime_checked = true
+        end
+        return orig_close(self, w)
+    end
+    truthy(tapSheetHit(s, "item_menu", function(a) return a.anno == a_dg_noted end))
+    s:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(s, "edit_note"))
+    local long_title = string.rep("é", 300) -- 600 bytes UTF-8
+    last_input_dialog:setInputText(long_title)
+    last_input_dialog:clickButton("Save")
+    UIManager.close = orig_close
+    truthy(ime_checked, "IME closed before UIManager:close")
+    truthy(#a_dg_noted.note <= 500, "dogear note truncated <= 500 bytes")
+    eq(#a_dg_noted.note % 2, 0, "UTF-8 boundary preserved")
+    eq(a_dg_noted.text, "in Chapter 2", "dogear text untouched")
+    eq(a_dg_noted.page, "/body/p45", "dogear page untouched")
+    eq(a_dg_noted.datetime, "2026-12-20 08:03:00", "dogear datetime untouched")
+    eq(ui.doc_settings.data.bookorbit_exchanged_at, exchanged_before, "exchange marker untouched")
+    truthy(a_dg_noted.datetime_updated ~= nil, "datetime_updated stamped")
+
+    -- Highlight note edit hits BookOrbitNoteStamp and emits type-flip delta counts.
+    s:paintTo(newBB(), 0, 0)
+    clearLog()
+    truthy(tapSheetHit(s, "item_menu", function(a) return a.anno == a_hl end))
+    s:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(s, "edit_note"))
+    last_input_dialog:setInputText("New highlight note")
+    last_input_dialog:clickButton("Save")
+    eq(count("notestamp"), 1, "BookOrbitNoteStamp hit")
+    eq(a_hl.note, "New highlight note")
+    local evs = events(ui, "AnnotationsModified")
+    local last_ev = evs[#evs]
+    eq(last_ev.args[1].nb_highlights_added, -1)
+    eq(last_ev.args[1].nb_notes_added, 1)
+
+    -- Recolor calls applyHighlightChanges.
+    s:paintTo(newBB(), 0, 0)
+    clearLog()
+    truthy(tapSheetHit(s, "item_menu", function(a) return a.anno == a_hl end))
+    s:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(s, "swatch", function(a) return a.color == "green" end))
+    eq(a_hl.color, "green")
+    eq(count("apply_highlight_changes"), 1)
+    s:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(s, "popover_back"))
+
+    -- Plain dogear delete emits AnnotationsModified despite KOReader quirk & dirties dogear region.
+    s:paintTo(newBB(), 0, 0)
+    clearLog()
+    local ev_before = #events(ui, "AnnotationsModified")
+    truthy(tapSheetHit(s, "item_menu", function(a) return a.anno == a_dg_plain end))
+    s:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(s, "delete"))
+    eq(#events(ui, "AnnotationsModified"), ev_before + 1, "plain dogear delete emitted AnnotationsModified")
+    truthy(count("dirty", function(e) return e[3] ~= nil and e[3].x == 980 end) >= 1, "dogear region dirtied")
+
+    -- Tap card calls gotoBookmark(anno.page, anno.pos0).
+    s:paintTo(newBB(), 0, 0)
+    clearLog()
+    truthy(tapSheetHit(s, "jump", function(a) return a.anno == a_note end))
+    local gb = last("goto_bookmark")
+    eq(gb[1], "/body/p20"); eq(gb[2], "/body/p20")
+
+    -- Filter/sort persist in orbitreader.lua, zero G_reader_settings writes.
+    eq(gsettings_writes, 0)
+    eq(textbox_stats.allocs, textbox_stats.frees, "all bookmark TextBoxWidget probes freed")
+    eq(activeTextBoxCount(), 0)
+
+    -- Disable restores exact rawget slot.
+    plugin:setSetting("bookmarks_sheet", false); plugin:onSettingChanged("bookmarks_sheet")
+    eq(rawget(ui.bookmark, "onShowBookmark"), nil)
+end)
+
+test("Search (CRE): direct searchText, 5000-hit O(1) pagination, PTF snippets, Aa toggle, stepper & teardown", function()
+    reset()
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+
+    local big = {}
+    for i = 1, 5000 do
+        big[i] = {
+            start = "/body/p" .. ((i % 150) + 1),
+            ["end"] = "/body/p" .. ((i % 150) + 1) .. ":e",
+            prev_text = "before match",
+            matched_word_prefix = "",
+            matched_text = "needle",
+            matched_word_suffix = "s",
+            next_text = "after match",
+        }
+    end
+    ui.document.findAllText = function(_, q, ci)
+        if ci == false then return nil end -- simulate 0 hits when case-sensitive toggled on
+        return big
+    end
+
+    -- Direct phrase searchText skips InputDialog & check_button_case.
+    ui.search.check_button_case = nil
+    ui.search:searchText("needle")
+    eq(count("input_dialog_open"), 0, "skipped InputDialog")
+    local s = OrbitSearch.currentSheet(ui)
+    truthy(s and UIManager:isWidgetShown(s), "results sheet shown")
+    eq(textbox_stats.allocs, s.plan.per_page, "O(1): only visible page rows allocated TextBoxWidgets")
+    s:paintTo(newBB(), 0, 0)
+    local pt_text = last("textbox_paint")[1]
+    truthy(pt_text:find(TextBoxWidget.PTF_BOLD_START, 1, true), "PTF bold span present")
+    truthy(not pt_text:find("<b", 1, true), "no literal HTML tags in TextBoxWidget")
+
+    -- Page turn frees old visible rows.
+    s:onPageNext()
+    eq(activeTextBoxCount(), s.plan.per_page, "previous page TextBoxWidgets freed")
+    s:paintTo(newBB(), 0, 0)
+
+    -- Pick match -> closes sheet, runs single-arg onGotoXPointer BEFORE getTextFromXPointers.
+    clearLog()
+    truthy(tapSheetHit(s, "pick"))
+    local stp = OrbitSearch.currentStepper(ui)
+    truthy(stp and UIManager:isWidgetShown(stp), "floating match stepper shown")
+    local go_idx, hl_idx
+    for idx, e in ipairs(log) do
+        if e.kind == "rolling_goto_xp" and not go_idx then
+            eq(e[2], nil, "single-arg onGotoXPointer (no marker_xp flash)")
+            go_idx = idx
+        elseif e.kind == "get_text_xpointers" and not hl_idx then
+            hl_idx = idx
+        end
+    end
+    truthy(go_idx and hl_idx and go_idx < hl_idx, "onGotoXPointer called before getTextFromXPointers")
+
+    -- Results pill closes stepper with restorePageView and reopens sheet.
+    stp:paintTo(newBB(), 0, 0)
+    clearLog()
+    truthy(tapSheetHit(stp, "results"))
+    eq(count("restore_page_view"), 1)
+    s = OrbitSearch.currentSheet(ui)
+    truthy(s and UIManager:isWidgetShown(s))
+    s:paintTo(newBB(), 0, 0)
+
+    -- Aa pill flips case_insensitive, busts last_search_hash, updates to empty state cleanly when 0 hits.
+    truthy(tapSheetHit(s, "toggle_case"))
+    eq(ui.search.case_insensitive, false)
+    eq(s.plan.total, 0, "empty state shown after 0-hit case toggle")
+    s:paintTo(newBB(), 0, 0)
+    -- Flip Aa back -> restores results in a fresh sheet.
+    truthy(tapSheetHit(s, "toggle_case"))
+    s = OrbitSearch.currentSheet(ui)
+    eq(ui.search.case_insensitive, true)
+    eq(s.plan.total, 5000)
+
+    -- Opening OrbitOverlay closes active floating search stepper with restorePageView.
+    s:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(s, "pick"))
+    truthy(OrbitSearch.currentStepper(ui) ~= nil)
+    clearLog()
+    plugin:toggleOverlay()
+    eq(OrbitSearch.currentStepper(ui), nil, "stepper closed on overlay open")
+    eq(count("restore_page_view"), 1)
+    plugin:closeOverlay()
+
+    eq(textbox_stats.allocs, textbox_stats.frees, "all search TextBoxWidgets freed")
+    eq(activeTextBoxCount(), 0)
+    eq(gsettings_writes, 0)
+end)
+
+test("Search (PDF): skim_mode, nativeToPageRectTransform, 0-indexed onGotoLink, 1-indexed temp, incremental stepper & disable", function()
+    reset()
+    local ui = makeUI({ paging = true })
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+
+    ui.document.findAllText = function()
+        return {
+            { start = 15, boxes = { { x = 10, y = 20, w = 50, h = 12 } },
+              prev_text = "foo", matched_text = "bar", next_text = "baz" },
+            { start = 22, boxes = { { x = 30, y = 40, w = 60, h = 12 } },
+              prev_text = "hi", matched_text = "bar", next_text = "bye" },
+        }
+    end
+    ui.search:searchText("bar")
+    local s = OrbitSearch.currentSheet(ui)
+    s:paintTo(newBB(), 0, 0)
+    clearLog()
+    truthy(tapSheetHit(s, "pick"))
+    eq(count("enter_skim"), 1, "entered skim_mode for PDF hit")
+    eq(count("native_to_page"), 1, "nativeToPageRectTransform called")
+    local gl = last("goto_link")
+    eq(gl[1].page, 14, "onGotoLink used 0-indexed page - 1")
+    truthy(ui.view.highlight.temp[15] ~= nil, "view.highlight.temp used 1-indexed page")
+    eq(ui.view.highlight.temp[15][1].x, 20, "transformed box stored")
+
+    local stp = OrbitSearch.currentStepper(ui)
+    stp:paintTo(newBB(), 0, 0)
+    clearLog()
+    stp:onTap(nil, { pos = { x = 500, y = 200 } }) -- outside tap closes stepper
+    eq(count("restore_page_view"), 1)
+    eq(count("exit_skim"), 1, "exited skim_mode on close")
+    eq(ui.view.highlight.temp[15], nil, "temp highlight cleared")
+
+    -- Incremental stepper stores rs.search_dialog, steps, and cleans up.
+    ui.document.findText = function(_, _p, origin, dir)
+        return { page = (origin == -1 and dir == 1) and 90 or 12, { x = 1, y = 2, w = 3, h = 4 } }
+    end
+    ui.search:onShowSearchDialog("bar", 0)
+    truthy(ui.search.search_dialog ~= nil, "rs.search_dialog set")
+    ui.search.search_dialog:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(ui.search.search_dialog, "from_end"))
+    eq(ui.current, 90)
+    ui.search.search_dialog:close()
+    eq(ui.search.search_dialog, nil)
+
+    -- Disable restores all 4 rawget slots on ui.search.
+    plugin:setSetting("search_sheet", false); plugin:onSettingChanged("search_sheet")
+    for _, name in ipairs({ "onShowFindAllResults", "gotoResultsItem", "onShowSearchDialog", "searchText" }) do
+        eq(rawget(ui.search, name), nil, "restored " .. name)
+    end
+    eq(gsettings_writes, 0)
+end)
+
+test("Search (CRE): yielding Trapper:wrap defers searchText and Aa 0-hit refresh until coroutine resumes", function()
+    reset()
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+
+    local hits = {
+        { start = "/body/p1", ["end"] = "/body/p1:e", prev_text = "a", matched_text = "needle", next_text = "b" },
+        { start = "/body/p2", ["end"] = "/body/p2:e", prev_text = "c", matched_text = "needle", next_text = "d" },
+    }
+    ui.document.findAllText = function(_, _q, ci)
+        if ci == false then return nil end
+        return hits
+    end
+
+    Trapper.defer = true
+    ui.search:searchText("needle")
+    eq(OrbitSearch.currentSheet(ui), nil, "sheet not opened before coroutine resumes")
+    Trapper.resumeAll()
+    local s = OrbitSearch.currentSheet(ui)
+    truthy(s and UIManager:isWidgetShown(s), "sheet opened after resume")
+    eq(s.plan.total, 2)
+
+    s:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(s, "toggle_case"))
+    eq(s.plan.total, 2, "Aa did not prematurely refresh on yield")
+    Trapper.resumeAll()
+    eq(s.plan.total, 0, "Aa 0-hit refresh ran inside resumed coroutine")
+
+    s:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(s, "toggle_case"))
+    eq(s.plan.total, 0, "second Aa did not prematurely refresh on yield")
+    Trapper.resumeAll()
+    s = OrbitSearch.currentSheet(ui)
+    truthy(s and s.plan.total == 2, "results restored after resume")
+
+    OrbitSearch.close(ui)
+    Trapper.defer = false
+    eq(activeTextBoxCount(), 0)
+end)
+
 -- ------------------------------------------------------------- lifecycle
 test("Lifecycle: close document tears everything down", function()
     reset()
@@ -2201,6 +3003,12 @@ test("Lifecycle: close document tears everything down", function()
     eq(rawget(ui.highlight, "onShowHighlightMenu"), nil)
     eq(rawget(ui.dictionary, "showDict"), nil)
     eq(rawget(ui.wikipedia, "showDict"), nil)
+    eq(rawget(ui.toc, "onShowToc"), nil)
+    eq(rawget(ui.bookmark, "onShowBookmark"), nil)
+    eq(rawget(ui.search, "onShowFindAllResults"), nil)
+    eq(rawget(ui.search, "gotoResultsItem"), nil)
+    eq(rawget(ui.search, "onShowSearchDialog"), nil)
+    eq(rawget(ui.search, "searchText"), nil)
     truthy(not Footer.isEnabled(ui))
     eq(plugin.active, false)
 end)

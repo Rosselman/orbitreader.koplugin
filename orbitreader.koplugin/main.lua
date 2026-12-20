@@ -11,6 +11,9 @@ orbitreader: a reader-only BookOrbit-style chrome for KOReader.
   * optional footer restyle (orbit_footer), instance-level and reversible
   * selection & highlight card (orbit_highlight) on ui.highlight
   * dictionary & Wikipedia sheet (orbit_dict) on ui.dictionary + ui.wikipedia
+  * table of contents sheet (orbit_toc) on ui.toc
+  * bookmarks & annotations sheet (orbit_bookmarks) on ui.bookmark
+  * full-text search sheet & floating match steppers (orbit_search) on ui.search
 
 See ARCHITECTURE.md for the audited contracts behind each choice.
 ]]
@@ -60,6 +63,11 @@ local DEFAULTS = {
     custom_footer = false,    -- restyle the persistent reading footer
     highlight_menu = true,    -- replace text-selection & highlight popups
     dict_sheet = true,        -- replace dictionary & Wikipedia popups
+    toc_sheet = true,         -- replace Table of Contents with BookOrbit sheet
+    bookmarks_sheet = true,   -- replace Bookmarks & annotations browser
+    search_sheet = true,      -- replace full-text search results & match steppers
+    bookmarks_filter = "all", -- all | highlight | note | bookmark
+    bookmarks_sort = "book",  -- book | recent
     ui_scale = 1.05,          -- BookOrbit interface size step
 }
 
@@ -258,6 +266,9 @@ function OrbitReader:onReaderReady()
     self:applyFooterHook()
     self:applyHighlightHook()
     self:applyDictHook()
+    self:applyTocHook()
+    self:applyBookmarksHook()
+    self:applySearchHook()
 end
 
 function OrbitReader:onSetDimensions()
@@ -269,6 +280,12 @@ function OrbitReader:onSetDimensions()
     if Hl and Hl.close then pcall(Hl.close, self.ui) end
     local Dict = loadModule("orbit_dict")
     if Dict and Dict.close then pcall(Dict.close, self.ui) end
+    local Toc = loadModule("orbit_toc")
+    if Toc and Toc.close then pcall(Toc.close, self.ui) end
+    local Bm = loadModule("orbit_bookmarks")
+    if Bm and Bm.close then pcall(Bm.close, self.ui) end
+    local Search = loadModule("orbit_search")
+    if Search and Search.close then pcall(Search.close, self.ui) end
     UIManager:nextTick(function()
         if self.active then self:applyTapZone() end
     end)
@@ -295,6 +312,12 @@ function OrbitReader:onCloseDocument()
     if Hl and Hl.close then pcall(Hl.close, self.ui) end
     local Dict = loadModule("orbit_dict")
     if Dict and Dict.close then pcall(Dict.close, self.ui) end
+    local Toc = loadModule("orbit_toc")
+    if Toc and Toc.close then pcall(Toc.close, self.ui) end
+    local Bm = loadModule("orbit_bookmarks")
+    if Bm and Bm.close then pcall(Bm.close, self.ui) end
+    local Search = loadModule("orbit_search")
+    if Search and Search.close then pcall(Search.close, self.ui) end
 end
 
 function OrbitReader:onCloseWidget()
@@ -307,6 +330,12 @@ function OrbitReader:onCloseWidget()
     if Hl and Hl.disable then pcall(Hl.disable, self.ui) end
     local Dict = loadModule("orbit_dict")
     if Dict and Dict.disable then pcall(Dict.disable, self.ui) end
+    local Toc = loadModule("orbit_toc")
+    if Toc and Toc.disable then pcall(Toc.disable, self.ui) end
+    local Bm = loadModule("orbit_bookmarks")
+    if Bm and Bm.disable then pcall(Bm.disable, self.ui) end
+    local Search = loadModule("orbit_search")
+    if Search and Search.disable then pcall(Search.disable, self.ui) end
     self.active = false
 end
 
@@ -372,11 +401,17 @@ function OrbitReader:onOrbitTap(ges)
     return self:toggleOverlay(ges)
 end
 
+function OrbitReader:closeSearchStepper()
+    local Search = loadModule("orbit_search")
+    if Search and Search.close then pcall(Search.close, self.ui) end
+end
+
 function OrbitReader:toggleOverlay()
     if self.overlay then
         self:closeOverlay()
         return true
     end
+    self:closeSearchStepper()
     local Overlay = loadModule("orbit_overlay")
     if not Overlay then return false end
     local ok, widget = pcall(Overlay.new, Overlay, {
@@ -543,6 +578,7 @@ function OrbitReader:installConfigSheetHook(cfg)
         local Sheet = loadModule("orbit_configsheet")
         if Sheet and plugin.active and plugin:getSetting("config_sheet") and not plugin:stockMenuActive() then
             plugin:closeOverlay()
+            plugin:closeSearchStepper()
             local ok2, shown = pcall(Sheet.open, ui, this.options, this.configurable, plugin)
             if ok2 and shown then
                 ui:handleEvent(Event:new("HandledAsSwipe"))
@@ -646,6 +682,39 @@ function OrbitReader:applyDictHook()
     end
 end
 
+function OrbitReader:applyTocHook()
+    local Toc = loadModule("orbit_toc")
+    if not (Toc and self.ui and self.ui.toc) then return end
+    if self.active and self:getSetting("toc_sheet") then
+        local ok, err = pcall(Toc.enable, self.ui, self)
+        if not ok then logger.warn("orbitreader: toc enable failed:", err) end
+    else
+        pcall(Toc.disable, self.ui)
+    end
+end
+
+function OrbitReader:applyBookmarksHook()
+    local Bm = loadModule("orbit_bookmarks")
+    if not (Bm and self.ui and self.ui.bookmark) then return end
+    if self.active and self:getSetting("bookmarks_sheet") then
+        local ok, err = pcall(Bm.enable, self.ui, self)
+        if not ok then logger.warn("orbitreader: bookmarks enable failed:", err) end
+    else
+        pcall(Bm.disable, self.ui)
+    end
+end
+
+function OrbitReader:applySearchHook()
+    local Search = loadModule("orbit_search")
+    if not (Search and self.ui and self.ui.search) then return end
+    if self.active and self:getSetting("search_sheet") then
+        local ok, err = pcall(Search.enable, self.ui, self)
+        if not ok then logger.warn("orbitreader: search enable failed:", err) end
+    else
+        pcall(Search.disable, self.ui)
+    end
+end
+
 -- --------------------------------------------------------------- Gear menu
 function OrbitReader:addToMainMenu(menu_items)
     local plugin = self
@@ -730,6 +799,15 @@ function OrbitReader:addToMainMenu(menu_items)
             toggle("dict_sheet", _("Dictionary & Wikipedia sheet"),
                 _("Replaces KOReader's dictionary and Wikipedia popups with an adaptive BookOrbit card and bottom sheet with breadcrumb navigation. Turn off to restore stock popups."),
                 function() return (plugin.ui.dictionary ~= nil or plugin.ui.wikipedia ~= nil) and loadModule("orbit_dict") ~= nil end),
+            toggle("toc_sheet", _("Table of contents sheet"),
+                _("Replaces KOReader's Table of Contents with a collapsible BookOrbit-style bottom sheet. Turn off to restore the stock menu."),
+                function() return plugin.ui.toc ~= nil and loadModule("orbit_toc") ~= nil end),
+            toggle("bookmarks_sheet", _("Bookmarks & highlights sheet"),
+                _("Replaces KOReader's Bookmarks browser with a filterable BookOrbit-style bottom sheet preserving BookOrbit highlight and bookmark sync. Turn off to restore the stock browser."),
+                function() return plugin.ui.bookmark ~= nil and loadModule("orbit_bookmarks") ~= nil end),
+            toggle("search_sheet", _("Full-text search sheet"),
+                _("Replaces KOReader's search results list and floating match steppers with BookOrbit-style surfaces while reusing KOReader's search engine and input dialog. Turn off to restore stock search UI."),
+                function() return plugin.ui.search ~= nil and loadModule("orbit_search") ~= nil end),
         },
     }
 end
@@ -748,6 +826,12 @@ function OrbitReader:onSettingChanged(key)
         if Hl and Hl.close then pcall(Hl.close, self.ui) end
         local Dict = loadModule("orbit_dict")
         if Dict and Dict.close then pcall(Dict.close, self.ui) end
+        local Toc = loadModule("orbit_toc")
+        if Toc and Toc.close then pcall(Toc.close, self.ui) end
+        local Bm = loadModule("orbit_bookmarks")
+        if Bm and Bm.close then pcall(Bm.close, self.ui) end
+        local Search = loadModule("orbit_search")
+        if Search and Search.close then pcall(Search.close, self.ui) end
         if self:getSetting("custom_footer") then self:applyFooterHook() end
     elseif key == "config_sheet" then
         self:applyConfigSheetHook()
@@ -757,6 +841,12 @@ function OrbitReader:onSettingChanged(key)
         self:applyHighlightHook()
     elseif key == "dict_sheet" then
         self:applyDictHook()
+    elseif key == "toc_sheet" then
+        self:applyTocHook()
+    elseif key == "bookmarks_sheet" then
+        self:applyBookmarksHook()
+    elseif key == "search_sheet" then
+        self:applySearchHook()
     end
 end
 
