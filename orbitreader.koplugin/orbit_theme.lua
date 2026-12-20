@@ -1,0 +1,914 @@
+--[[--
+orbit_theme: BookOrbit-matched drawing primitives for orbitreader.
+
+Values are taken from bookorbit.koplugin so the reader chrome looks like the
+Home dashboard (see ARCHITECTURE.md §2):
+  * units: BoardMetrics dp = KOReader scale x density step x interface size
+    (BO/bookorbit_board_metrics.lua:89-158)
+  * grays: Blitbuffer Color8 levels (BO/bookorbit_board_metrics.lua:37-61)
+  * card r12 / sheet r16 / pill r=h/2 / segmented / stepper
+    (BO/bookorbit_menu_ui.lua:39-199, BO/bookorbit_dialog_ui.lua:45-60)
+  * Outline / Soft tiles (BO/bookorbit_board_widgets.lua:1883-1890)
+  * RGB-aware rounded painting (BO/bookorbit_board_ui.lua:46-87, 175-208)
+
+This module has no reader state. Interactive parts are wrapped in hit areas
+that record where they were painted. The owning widget does the hit testing
+itself with Theme.findHit, as BookOrbit's MenuPage does.
+
+Rounded corners are never masked by KOReader (framecontainer.lua:123-140,
+blitbuffer.lua:2325-2510): pixels outside an arc keep whatever Screen.bb
+already held. So:
+  * a card that floats on the page is painted over the live page (correct);
+  * a nested part repainted in isolation (a pill on a card) passes
+    `mask = <parent surface>` so its corner pixels are reset first;
+  * a card that changes size or position is refreshed with
+    Theme.dirtyUnder(ui, region), which repaints the page beneath it;
+  * tap feedback never uses square inversion on rounded shapes.
+]]
+
+local Blitbuffer = require("ffi/blitbuffer")
+local CenterContainer = require("ui/widget/container/centercontainer")
+local Device = require("device")
+local Font = require("ui/font")
+local Geom = require("ui/geometry")
+local HorizontalGroup = require("ui/widget/horizontalgroup")
+local HorizontalSpan = require("ui/widget/horizontalspan")
+local IconWidget = require("ui/widget/iconwidget")
+local TextWidget = require("ui/widget/textwidget")
+local UIManager = require("ui/uimanager")
+local VerticalGroup = require("ui/widget/verticalgroup")
+local Widget = require("ui/widget/widget")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+
+local Screen = Device.screen
+
+local Theme = {}
+
+-- ------------------------------------------------------------------ grays
+-- The sixteen panel gray levels, named as in BookOrbit.
+local INK = {
+    black = Blitbuffer.COLOR_BLACK,
+    g1 = Blitbuffer.COLOR_GRAY_1, g2 = Blitbuffer.COLOR_GRAY_2,
+    g3 = Blitbuffer.COLOR_GRAY_3, g4 = Blitbuffer.COLOR_GRAY_4,
+    g5 = Blitbuffer.COLOR_GRAY_5, g6 = Blitbuffer.COLOR_GRAY_6,
+    g7 = Blitbuffer.COLOR_GRAY_7, g8 = Blitbuffer.COLOR_DARK_GRAY,
+    g9 = Blitbuffer.COLOR_GRAY_9, ga = Blitbuffer.COLOR_GRAY,
+    gb = Blitbuffer.COLOR_GRAY_B, gc = Blitbuffer.COLOR_LIGHT_GRAY,
+    gd = Blitbuffer.COLOR_GRAY_D, ge = Blitbuffer.COLOR_GRAY_E,
+    white = Blitbuffer.COLOR_WHITE,
+}
+Theme.INK = INK
+
+-- BookOrbit's "blue" family (BO/bookorbit_board_colour.lua:31-43).
+Theme.ACCENT = { ink = "#2b61d6", deep = "#1b397d", tint = "#c8d7f6", wash = "#dde6f9" }
+
+Theme.STYLES = { "outline", "soft" }
+
+-- ----------------------------------------------------------------- metrics
+local FACES = {
+    sans = "NotoSans-Regular.ttf",
+    sans_italic = "NotoSans-Italic.ttf",
+    serif = "NotoSerif-Regular.ttf",
+    serif_italic = "NotoSerif-Italic.ttf",
+}
+
+local UI_SCALES = { 1, 1.05, 1.1, 1.15, 1.2 }
+local user_scale = 1.05
+local metrics = nil
+
+local function clamp(v, lo, hi)
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+end
+Theme.clamp = clamp
+
+--- Sets the interface size multiplier (BookOrbit's ui_scale steps).
+function Theme.setUserScale(value)
+    local n = tonumber(value) or 1.05
+    local best = 1.05
+    for _i, s in ipairs(UI_SCALES) do
+        if math.abs(s - n) < math.abs(best - n) then best = s end
+    end
+    user_scale = best
+    metrics = nil
+    return best
+end
+
+--- Screen-dependent scale, recomputed after rotation or a DPI change.
+function Theme.metrics()
+    local w, h = Screen:getWidth(), Screen:getHeight()
+    local dpi = Screen:getDPI()
+    if metrics and metrics.w == w and metrics.h == h and metrics.dpi == dpi and metrics.user == user_scale then
+        return metrics
+    end
+    local short = math.min(w, h)
+    -- KOReader's own scale (short side / 600, DPI override aware).
+    local base = Screen:scaleBySize(10000) / 10000
+    -- BookOrbit's density step (BO/bookorbit_board_metrics.lua:91-96).
+    local adj = 1
+    if dpi and dpi > 0 and short > 0 then
+        adj = clamp(math.sqrt(3.6 / (short / dpi)), 0.78, 1.12)
+        adj = math.floor(adj * 100 + 0.5) / 100
+    end
+    metrics = {
+        w = w, h = h, dpi = dpi, user = user_scale,
+        adj = adj,
+        dp = base * adj * user_scale,
+        layout_dp = base * adj,
+    }
+    metrics.LW = w / metrics.layout_dp
+    return metrics
+end
+
+--- dp to device pixels. Rounded up, so a positive size never becomes 0.
+function Theme.px(n)
+    if not n or n <= 0 then return 0 end
+    return math.ceil(n * Theme.metrics().dp - 1e-7)
+end
+local px = Theme.px
+
+--- Hairline (dividers): max(1, round(0.75 dp)).
+function Theme.hair()
+    return math.max(1, math.floor(Theme.metrics().dp * 0.75 + 0.5))
+end
+
+--- Outline border: max(1, 1 dp).
+function Theme.line()
+    return math.max(1, px(1))
+end
+
+--- Firm border (outline pill, segmented frame, Ink tiles): max(1, 1.5 dp).
+function Theme.firm()
+    return math.max(1, px(1.5))
+end
+
+--- Side margin for cards, stepping with layout width (BO/bookorbit_menu_ui.lua:25-28).
+function Theme.margin()
+    local W = Theme.metrics().LW
+    return px(W >= 900 and 28 or W >= 700 and 24 or W >= 560 and 20 or 16)
+end
+
+--- A face at nominal size n. Font:getFace applies scaleBySize itself, so it
+--- only receives the density step and the interface size.
+function Theme.face(n, kind)
+    local m = Theme.metrics()
+    return Font:getFace(FACES[kind or "sans"] or FACES.sans, (n or 14) * m.adj * m.user)
+end
+
+-- ------------------------------------------------------------------ colour
+--- True when RGB colour should be painted: the panel is colour, the user has
+--- colour rendering on, and this Blitbuffer build supports RGB colour values.
+function Theme.isColor()
+    if not (Blitbuffer.ColorRGB32 and Blitbuffer.isColor8) then return false end
+    local has
+    if Screen.isColorScreen then
+        has = Screen:isColorScreen()
+    elseif Device.hasColorScreen then
+        has = Device:hasColorScreen()
+    end
+    if not has then return false end
+    if Screen.isColorEnabled then return Screen:isColorEnabled() and true or false end
+    return true
+end
+
+--- Refresh dither hint for regions that may hold colour.
+function Theme.dither()
+    return Theme.isColor()
+end
+
+--- A truthiness test, never == nil: LuaJIT routes a cdata comparison with nil
+--- through __eq (BO/bookorbit_board_ui.lua:51-57).
+local function isRGB(c)
+    if not c or not Blitbuffer.isColor8 then return false end
+    return not Blitbuffer.isColor8(c)
+end
+Theme.isRGB = isRGB
+
+local colour_cache = {}
+
+local function parseHex(hex)
+    hex = tostring(hex or ""):gsub("^#", "")
+    if #hex ~= 6 then return nil end
+    local r, g, b = tonumber(hex:sub(1, 2), 16), tonumber(hex:sub(3, 4), 16), tonumber(hex:sub(5, 6), 16)
+    if not (r and g and b) then return nil end
+    return r, g, b
+end
+
+--- Push a colour away from its own luma: E Ink colour filters wash out
+--- saturation, and BookOrbit boosts its families by ×1.4 there
+--- (BO/bookorbit_board_colour.lua:248-256).
+local function boost(r, g, b, k)
+    local l = 0.299 * r + 0.587 * g + 0.114 * b
+    local function ch(c) return math.floor(clamp(l + (c - l) * k, 0, 255) + 0.5) end
+    return ch(r), ch(g), ch(b)
+end
+
+--- An RGB colour when colour is on, otherwise `gray` (the grayscale fallback
+--- contract of BO/bookorbit_board_colour.lua:298-431).
+function Theme.hex(hex, gray)
+    if not Theme.isColor() then return gray end
+    local eink = Device.hasEinkScreen and Device:hasEinkScreen()
+    local key = tostring(hex) .. (eink and ":e" or "")
+    local c = colour_cache[key]
+    if c then return c end
+    local r, g, b = parseHex(hex)
+    if not r then return gray end
+    if eink then r, g, b = boost(r, g, b, 1.4) end
+    c = Blitbuffer.ColorRGB32(r, g, b, 0xFF)
+    colour_cache[key] = c
+    return c
+end
+
+-- ----------------------------------------------------------------- palette
+--- Resolves a card style into concrete colours and sizes.
+--- style: "outline" (default) | "soft"
+function Theme.palette(style)
+    local soft = style == "soft"
+    local p = {
+        style = soft and "soft" or "outline",
+        -- text
+        fg = INK.black,
+        secondary = INK.g3,
+        muted = INK.g4,
+        disabled = INK.ga,
+        -- surfaces
+        card_bg = soft and INK.ge or INK.white,
+        card_border = soft and 0 or Theme.line(),
+        card_border_col = INK.g8,
+        card_radius = px(12),
+        sheet_radius = px(16),
+        pad = px(16),
+        gap = px(10),
+        divider = INK.gb,
+        -- pills
+        pill_bg = INK.white,
+        pill_border = soft and 0 or Theme.line(),
+        pill_border_col = INK.g8,
+        pill_fg = INK.black,
+        active_bg = INK.black,
+        active_fg = INK.white,
+        chip_bg = soft and INK.white or INK.ge,
+        -- tracks (progress, scrubber)
+        track = soft and INK.gc or INK.gd,
+        fill = INK.black,
+        tick = INK.g6,
+    }
+    -- Colour panels: BookOrbit's accent on progress fill and chips; text
+    -- and active pills stay black, which reads best through a colour filter.
+    p.accent = Theme.hex(Theme.ACCENT.ink, INK.black)
+    p.accent_wash = Theme.hex(Theme.ACCENT.wash, p.chip_bg)
+    p.fill = p.accent
+    return p
+end
+
+-- ----------------------------------------------------------------- painting
+-- Android defers night-mode inversion to the window copy, but the Lua RGB
+-- painters honour the inverse flag at paint time (BO/bookorbit_board_ui.lua:59-71).
+local function rgbCanvas(bb)
+    if not (Device.isAndroid and Device:isAndroid()) then return bb end
+    if not (bb.getInverse and bb:getInverse() == 1 and bb.viewport) then return bb end
+    local view = bb:viewport(0, 0, bb:getWidth(), bb:getHeight())
+    view:setInverse(0)
+    return view
+end
+
+local function antiAlias()
+    return G_reader_settings == nil or G_reader_settings:nilOrTrue("anti_alias_ui")
+end
+
+function Theme.fillRect(bb, x, y, w, h, c)
+    if w <= 0 or h <= 0 or not c then return end
+    if isRGB(c) and bb.paintRectRGB32 then
+        rgbCanvas(bb):paintRectRGB32(x, y, w, h, c)
+    else
+        bb:paintRect(x, y, w, h, c)
+    end
+end
+
+function Theme.fillRounded(bb, x, y, w, h, c, r)
+    if w <= 0 or h <= 0 or not c then return end
+    r = math.min(r or 0, math.floor(w / 2), math.floor(h / 2))
+    if isRGB(c) and bb.paintRoundedRectRGB32 then
+        rgbCanvas(bb):paintRoundedRectRGB32(x, y, w, h, c, r)
+    else
+        bb:paintRoundedRect(x, y, w, h, c, r)
+    end
+end
+
+function Theme.strokeRounded(bb, x, y, w, h, bw, c, r)
+    if w <= 0 or h <= 0 or not c or not bw or bw <= 0 then return end
+    r = math.min(r or 0, math.floor(w / 2), math.floor(h / 2))
+    if isRGB(c) and bb.paintBorderRGB32 then
+        rgbCanvas(bb):paintBorderRGB32(x, y, w, h, bw, c, r, antiAlias())
+    else
+        bb:paintBorder(x, y, w, h, bw, c, r, antiAlias())
+    end
+end
+
+--- Fills a shape whose top corners are rounded and bottom corners square.
+function Theme.fillTopRounded(bb, x, y, w, h, c, r)
+    if w <= 0 or h <= 0 or not c then return end
+    r = math.min(r or 0, math.floor(w / 2), math.floor(h / 2))
+    if r <= 0 then return Theme.fillRect(bb, x, y, w, h, c) end
+    Theme.fillRounded(bb, x, y, w, 2 * r, c, r)
+    Theme.fillRect(bb, x, y + r, w, h - r, c)
+end
+
+--- Repaints the reader page under `region`, then whatever sits above it. Use
+--- this when a card shrinks, moves or closes, so the corners and the vacated
+--- area show the page again instead of stale pixels (uimanager.lua:1350-1395).
+--- ReaderUI is itself the root window in UIManager's stack: its child modules
+--- carry `dialog = ui`, but ui.dialog is usually nil on ReaderUI itself.
+function Theme.rootWindow(ui)
+    if not ui then return "all" end
+    local d = rawget(ui, "dialog")
+    return d or ui
+end
+
+function Theme.dirtyUnder(ui, region, refresh)
+    UIManager:setDirty(Theme.rootWindow(ui), refresh or "ui", region, Theme.dither())
+end
+
+-- ---------------------------------------------------------------- widgets
+--- A solid (optionally rounded) rectangle of any colour.
+local Rect = Widget:extend{ width = 0, height = 0, color = nil, radius = 0 }
+
+function Rect:getSize()
+    return Geom:new{ w = self.width, h = self.height }
+end
+
+function Rect:paintTo(bb, x, y)
+    self.dimen = Geom:new{ x = x, y = y, w = self.width, h = self.height }
+    if (self.radius or 0) > 0 then
+        Theme.fillRounded(bb, x, y, self.width, self.height, self.color, self.radius)
+    else
+        Theme.fillRect(bb, x, y, self.width, self.height, self.color)
+    end
+end
+
+function Theme.rect(w, h, color, radius)
+    return Rect:new{ width = math.max(0, w), height = math.max(0, h), color = color, radius = radius or 0 }
+end
+
+function Theme.span(w, h)
+    if (h or 0) > 0 then
+        return Rect:new{ width = math.max(0, w or 0), height = h }
+    end
+    return HorizontalSpan:new{ width = math.max(0, w or 0) }
+end
+
+--- A horizontal hairline divider.
+function Theme.divider(w, color)
+    return Theme.rect(w, Theme.hair(), color or INK.gb)
+end
+
+--[[--
+Rounded container. Paints fill and border with RGB-aware painters (unlike
+FrameContainer, whose border is always gray) and places one child.
+
+Fields: width/height (fixed, optional), radius, bg, border, border_col,
+padding / padding_h / padding_v, align ("center" | "left" | "right"),
+valign ("center" | "top"), mask (parent surface colour: the whole bounding box
+is filled with it first, so the corner pixels outside the arc are reset when
+this box is repainted on its own).
+]]
+local RoundedBox = WidgetContainer:extend{
+    width = nil, height = nil,
+    radius = 0, bg = nil, border = 0, border_col = nil,
+    padding = 0, padding_h = nil, padding_v = nil,
+    align = "center", valign = "center",
+    mask = nil,
+    top_only = false,
+}
+Theme.RoundedBox = RoundedBox
+
+function RoundedBox:_pads()
+    local ph = self.padding_h or self.padding or 0
+    local pv = self.padding_v or self.padding or 0
+    return ph, pv, self.border or 0
+end
+
+function RoundedBox:getSize()
+    local ph, pv, b = self:_pads()
+    local cs = self[1] and self[1]:getSize() or Geom:new{ w = 0, h = 0 }
+    return Geom:new{
+        w = self.width or (cs.w + 2 * (ph + b)),
+        h = self.height or (cs.h + 2 * (pv + b)),
+    }
+end
+
+function RoundedBox:paintTo(bb, x, y)
+    local s = self:getSize()
+    self.dimen = Geom:new{ x = x, y = y, w = s.w, h = s.h }
+    local r = self.radius or 0
+    local ph, pv, b = self:_pads()
+    if self.mask then Theme.fillRect(bb, x, y, s.w, s.h, self.mask) end
+    if self.top_only then
+        -- A sheet docked to the bottom edge: only the top corners are
+        -- rounded. Painted as a border-coloured shape with the surface inset
+        -- over it (no arc ever leaves the buffer).
+        if b > 0 and self.border_col then
+            Theme.fillTopRounded(bb, x, y, s.w, s.h, self.border_col, r)
+            Theme.fillTopRounded(bb, x + b, y + b, s.w - 2 * b, s.h - b, self.bg, math.max(0, r - b))
+        else
+            Theme.fillTopRounded(bb, x, y, s.w, s.h, self.bg, r)
+        end
+    else
+        if self.bg then Theme.fillRounded(bb, x, y, s.w, s.h, self.bg, r) end
+        if b > 0 and self.border_col then
+            Theme.strokeRounded(bb, x, y, s.w, s.h, b, self.border_col, r)
+        end
+    end
+    local child = self[1]
+    if not child then return end
+    local cs = child:getSize()
+    local ix, iy = x + b + ph, y + b + pv
+    local iw, ih = s.w - 2 * (b + ph), s.h - 2 * (b + pv)
+    local cx, cy = ix, iy
+    if self.align == "center" then
+        cx = ix + math.floor((iw - cs.w) / 2)
+    elseif self.align == "right" then
+        cx = ix + iw - cs.w
+    end
+    if self.valign == "center" then
+        cy = iy + math.floor((ih - cs.h) / 2)
+    end
+    child:paintTo(bb, cx, cy)
+end
+
+--- A card: o = { palette, child, w, h, radius, pad, pad_v, bg, border, border_col, align, mask }.
+function Theme.card(o)
+    local p = o.palette or Theme.palette()
+    return RoundedBox:new{
+        width = o.w, height = o.h,
+        radius = o.radius or p.card_radius,
+        bg = o.bg or p.card_bg,
+        border = o.border or p.card_border,
+        border_col = o.border_col or p.card_border_col,
+        padding_h = o.pad or p.pad,
+        padding_v = o.pad_v or px(12),
+        align = o.align or "left",
+        valign = o.valign or "top",
+        mask = o.mask,
+        o.child or Theme.span(0),
+    }
+end
+
+-- --------------------------------------------------------------------- text
+--- One line of text in an RGB colour. TextWidget paints gray only, so the line
+--- is set white-on-black once as a coverage mask and colour-blitted
+--- (BO/bookorbit_board_ui.lua:175-208).
+local ColourText = Widget:extend{ line = nil, color = nil }
+
+function ColourText:getSize()
+    return self.line:getSize()
+end
+
+function ColourText:getBaseline()
+    return self.line:getBaseline()
+end
+
+function ColourText:paintTo(bb, x, y)
+    local s = self.line:getSize()
+    self.dimen = Geom:new{ x = x, y = y, w = s.w, h = s.h }
+    if not self.mask then
+        local canvas = Blitbuffer.new(s.w, s.h, Blitbuffer.TYPE_BB8)
+        canvas:fill(Blitbuffer.COLOR_BLACK)
+        self.line:paintTo(canvas, 0, 0)
+        self.mask = canvas
+    end
+    if bb.colorblitFromRGB32 then
+        rgbCanvas(bb):colorblitFromRGB32(self.mask, x, y, 0, 0, s.w, s.h, self.color)
+    else
+        bb:colorblitFrom(self.mask, x, y, 0, 0, s.w, s.h, self.color)
+    end
+end
+
+function ColourText:free()
+    if self.mask then self.mask:free(); self.mask = nil end
+    if self.line and self.line.free then self.line:free() end
+end
+
+--- A single line. o: s (nominal size, default 14), b (bold), kind ("sans",
+--- "serif", ...), col, max_w.
+function Theme.text(str, o)
+    o = o or {}
+    local rgb = isRGB(o.col)
+    local tw = TextWidget:new{
+        text = tostring(str or ""),
+        face = Theme.face(o.s or 14, o.kind),
+        bold = o.b == true,
+        fgcolor = rgb and INK.white or (o.col or INK.black),
+        max_width = o.max_w,
+        padding = 0,
+    }
+    if rgb then return ColourText:new{ line = tw, color = o.col } end
+    return tw
+end
+
+-- Our own stroke icons ship in <plugin>/icons/<name>.svg.
+local PLUGIN_DIR = (function()
+    local src = debug.getinfo(1, "S").source or ""
+    src = src:gsub("^@", "")
+    return src:match("^(.*)/[^/]*$") or "."
+end)()
+Theme.PLUGIN_DIR = PLUGIN_DIR
+
+local icon_files = {}
+--- Resolves "orbit.<name>" to <plugin>/icons/<name>.svg when it exists.
+function Theme.iconFile(name)
+    local short = type(name) == "string" and name:match("^orbit%.(.+)$")
+    if not short then return nil end
+    local cached = icon_files[short]
+    if cached ~= nil then return cached or nil end
+    local path = PLUGIN_DIR .. "/icons/" .. short .. ".svg"
+    local f = io.open(path, "r")
+    if f then f:close() else path = false end
+    icon_files[short] = path
+    return path or nil
+end
+
+--- An icon: "orbit.<name>" (plugin icon) or a KOReader icon name.
+--- o: invert (white glyph on a dark surface), dim.
+function Theme.icon(name, size, o)
+    o = o or {}
+    local file = Theme.iconFile(name)
+    return IconWidget:new{
+        icon = (not file) and name or nil,
+        file = file,
+        dim = o.dim or nil,
+        width = size,
+        height = size,
+        -- Inverted icons paint their own (white) square and then invert it,
+        -- which is seamless on a black pill. Everything else keeps the alpha
+        -- channel so it sits cleanly on gray or colour surfaces.
+        alpha = not o.invert,
+        invert = o.invert or nil,
+    }
+end
+
+-- ----------------------------------------------------------------- hit areas
+--- A transparent wrapper that remembers where it was painted.
+local HitArea = WidgetContainer:extend{ action = nil, enabled = true }
+Theme.HitArea = HitArea
+
+function HitArea:getSize()
+    return self[1]:getSize()
+end
+
+function HitArea:paintTo(bb, x, y)
+    local s = self[1]:getSize()
+    self.dimen = Geom:new{ x = x, y = y, w = s.w, h = s.h }
+    self[1]:paintTo(bb, x, y)
+end
+
+--- Marks `child` as tappable. `sink` (optional) is the owner's list of hits.
+function Theme.hit(child, action, sink, enabled)
+    local area = HitArea:new{ action = action, enabled = enabled ~= false, child }
+    if sink then table.insert(sink, area) end
+    return area
+end
+
+--- The painted hit area under pos: the smallest one containing it, else the
+--- nearest one within `slop` (default 14 dp), as in aleph's MenuPage.
+function Theme.findHit(sink, pos, slop)
+    if not (sink and pos) then return nil end
+    slop = slop or px(14)
+    local best, best_area, near, near_d
+    for _i, area in ipairs(sink) do
+        local d = area.dimen
+        if d and d.w and area.enabled then
+            local inside = pos.x >= d.x and pos.x < d.x + d.w and pos.y >= d.y and pos.y < d.y + d.h
+            if inside then
+                local a = d.w * d.h
+                if not best or a < best_area then best, best_area = area, a end
+            elseif not best then
+                local dx = math.max(d.x - pos.x, 0, pos.x - (d.x + d.w - 1))
+                local dy = math.max(d.y - pos.y, 0, pos.y - (d.y + d.h - 1))
+                local dist = math.max(dx, dy)
+                if dist <= slop and (not near or dist < near_d) then near, near_d = area, dist end
+            end
+        end
+    end
+    return best or near
+end
+
+-- -------------------------------------------------------------------- pills
+--[[--
+Pill button (icon + label). Geometry from MenuUI.pill
+(BO/bookorbit_menu_ui.lua:169-186): radius = floor(h/2), pad_x 18 dp,
+icon gap 8 dp, label 15 bold.
+
+o = {
+  label, icon, icon_size (dp), active, enabled (default true),
+  kind = "outline" | "soft" | "ghost",   -- inactive surface
+  h (dp, default 44), s (font), pad_x (dp), w (px, fixed width),
+  palette, mask, action, hits,
+}
+]]
+function Theme.pill(o)
+    o = o or {}
+    local p = o.palette or Theme.palette()
+    local h = px(o.h or 44)
+    local enabled = o.enabled ~= false
+    local active = o.active and enabled
+    local fg = active and p.active_fg or (enabled and p.pill_fg or p.disabled)
+    local kind = o.kind or (p.style == "soft" and "soft" or "outline")
+
+    local bg, border, border_col
+    if active then
+        bg, border = p.active_bg, 0
+    elseif kind == "ghost" then
+        bg, border = nil, 0
+    elseif kind == "soft" then
+        bg, border = (p.style == "soft") and INK.white or INK.ge, 0
+    else
+        bg, border, border_col = p.pill_bg, math.max(p.pill_border, Theme.line()), p.pill_border_col
+    end
+
+    local has_label = o.label ~= nil and o.label ~= ""
+    local pad = px(o.pad_x or (has_label and 18 or 10))
+    local items = HorizontalGroup:new{ align = "center" }
+    if o.icon then
+        table.insert(items, Theme.icon(o.icon, px(o.icon_size or 18), { invert = active }))
+    end
+    if has_label then
+        if #items > 0 then table.insert(items, HorizontalSpan:new{ width = px(8) }) end
+        local max_w = o.w and (o.w - 2 * pad - (o.icon and (px(o.icon_size or 18) + px(8)) or 0)) or nil
+        table.insert(items, Theme.text(o.label, { s = o.s or 15, b = true, col = fg, max_w = max_w }))
+    end
+    local w = o.w or math.max(h, items:getSize().w + 2 * pad)
+    local pill = RoundedBox:new{
+        width = w, height = h,
+        radius = math.floor(h / 2),
+        bg = bg, border = border, border_col = border_col,
+        mask = o.mask,
+        items,
+    }
+    if o.action or o.hits then
+        return Theme.hit(pill, o.action, o.hits, enabled)
+    end
+    return pill
+end
+
+--- Small status chip (BO/bookorbit_menu_ui.lua:189-199): h 26, label 12 bold.
+--- o = { label, icon, ink (inverted), h, palette, mask }
+function Theme.chip(o)
+    o = o or {}
+    local p = o.palette or Theme.palette()
+    local h = px(o.h or 26)
+    local items = HorizontalGroup:new{ align = "center" }
+    if o.icon then
+        table.insert(items, Theme.icon(o.icon, px(14), { invert = o.ink }))
+        table.insert(items, HorizontalSpan:new{ width = px(5) })
+    end
+    table.insert(items, Theme.text(o.label or "", { s = 12, b = true, col = o.ink and INK.white or p.fg }))
+    local w = items:getSize().w + px(o.icon and 7 or 10) + px(10)
+    return RoundedBox:new{
+        width = w, height = h, radius = math.floor(h / 2),
+        bg = o.ink and INK.black or p.accent_wash,
+        mask = o.mask,
+        items,
+    }
+end
+
+-- --------------------------------------------------------------- segmented
+--[[--
+Rounded segmented pill control. Geometry from MenuUI.segmented
+(BO/bookorbit_menu_ui.lua:126-152), pill-shaped: the track is a rounded
+outline (radius h/2) and the selected segment an inked pill inside it, with
+hairlines between unselected neighbours.
+
+o = {
+  w (px), h (dp, default 40),
+  items = { { label = , icon = , enabled = }, ... },   -- or plain strings
+  selected (index or nil), palette, mask, hits,
+  action_for = function(index, item) return action end,
+  s (font, default 14),
+}
+]]
+local Segmented = WidgetContainer:extend{
+    width = 0, height = 0, border = 0, border_col = nil, track_bg = nil,
+    sel_bg = nil, sep_col = nil, selected = nil, inset = 0, mask = nil,
+    segs = nil, -- { { x = offset, w = width, widget = hit or content } }
+}
+
+function Segmented:getSize()
+    return Geom:new{ w = self.width, h = self.height }
+end
+
+function Segmented:paintTo(bb, x, y)
+    self.dimen = Geom:new{ x = x, y = y, w = self.width, h = self.height }
+    local h, b = self.height, self.border
+    local r = math.floor(h / 2)
+    if self.mask then Theme.fillRect(bb, x, y, self.width, h, self.mask) end
+    if self.track_bg then Theme.fillRounded(bb, x, y, self.width, h, self.track_bg, r) end
+    if b > 0 and self.border_col then
+        Theme.strokeRounded(bb, x, y, self.width, h, b, self.border_col, r)
+    end
+    local ih = h - 2 * b
+    local hair = Theme.hair()
+    local sep_pad = math.floor(ih / 4)
+    for i, seg in ipairs(self.segs) do
+        local sx = x + b + seg.x
+        if i == self.selected then
+            local inset = self.inset
+            local sh = ih - 2 * inset
+            Theme.fillRounded(bb, sx + inset, y + b + inset, seg.w - 2 * inset, sh, self.sel_bg, math.floor(sh / 2))
+        elseif i > 1 and self.selected ~= i - 1 then
+            Theme.fillRect(bb, sx, y + b + sep_pad, hair, ih - 2 * sep_pad, self.sep_col)
+        end
+        seg.widget:paintTo(bb, sx, y + b)
+    end
+end
+
+function Theme.segmented(o)
+    local p = o.palette or Theme.palette()
+    local h = px(o.h or 40)
+    local b = (p.style == "soft") and 0 or Theme.line()
+    local n = math.max(1, #o.items)
+    local inner = o.w - 2 * b
+    local seg_w = math.floor(inner / n)
+    local inset = math.max(1, px(3))
+    local segs = {}
+    local offset = 0
+    for i, item in ipairs(o.items) do
+        if type(item) ~= "table" then item = { label = tostring(item) } end
+        local sw = (i == n) and (inner - seg_w * (n - 1)) or seg_w
+        local on = i == o.selected
+        local enabled = item.enabled ~= false
+        local col = on and p.active_fg or (enabled and p.fg or p.disabled)
+        local content
+        if item.icon then
+            content = Theme.icon(item.icon, math.min(px(o.icon_size or 24), h - 2 * b - 2 * inset), { invert = on })
+        else
+            content = Theme.text(item.label or "", {
+                s = o.s or 14, b = on, col = col, max_w = math.max(px(8), sw - px(12)),
+            })
+        end
+        local cell = CenterContainer:new{ dimen = Geom:new{ w = sw, h = h - 2 * b }, content }
+        local action = o.action_for and o.action_for(i, item) or nil
+        local widget = (action or o.hits) and Theme.hit(cell, action, o.hits, enabled) or cell
+        table.insert(segs, { x = offset, w = sw, widget = widget })
+        offset = offset + sw
+    end
+    return Segmented:new{
+        width = o.w, height = h, border = b,
+        border_col = p.pill_border_col,
+        track_bg = (p.style == "soft") and INK.white or p.pill_bg,
+        sel_bg = p.active_bg, sep_col = INK.g8,
+        selected = o.selected, inset = inset, mask = o.mask,
+        segs = segs,
+    }
+end
+
+-- ------------------------------------------------------------------ stepper
+--[[--
+`[−] value [+]` pill stepper: one rounded pill with − and + cells and the
+value (18 bold) plus an optional muted unit (12, g4) between them
+(BO/bookorbit_menu_ui.lua:154-165, set in a single pill).
+
+o = {
+  value (string|number), unit, palette, mask, hits,
+  on_minus, on_plus (actions), minus_enabled, plus_enabled (default true),
+  h (dp, default 40), value_w (px, minimum value width), s (value font size),
+}
+]]
+function Theme.stepper(o)
+    local p = o.palette or Theme.palette()
+    local h = px(o.h or 40)
+    local b = (p.style == "soft") and 0 or Theme.line()
+    local ih = h - 2 * b
+    local btn_w = math.max(ih, px(44))
+
+    local function button(glyph, action, enabled)
+        enabled = enabled ~= false and action ~= nil
+        local t = Theme.text(glyph, { s = 20, b = true, col = enabled and p.fg or p.disabled })
+        local cell = CenterContainer:new{ dimen = Geom:new{ w = btn_w, h = ih }, t }
+        return Theme.hit(cell, action, o.hits, enabled)
+    end
+
+    -- Group children are collected in a plain table and measured on the
+    -- leaf widgets: a VerticalGroup caches its size and offsets on the first
+    -- getSize(), so nothing may be added to it afterwards.
+    local label = Theme.text(tostring(o.value == nil and "–" or o.value), { s = o.s or 16, b = true, col = p.fg })
+    local value_w = label:getSize().w
+    local parts = { label }
+    if o.progress then
+        local track_w = math.max(px(48), value_w)
+        value_w = track_w
+        table.insert(parts, Theme.span(0, px(3)))
+        table.insert(parts, Theme.track{
+            w = track_w, h = px(6), frac = o.progress, palette = p, knob = false,
+        })
+    elseif o.unit and o.unit ~= "" then
+        local unit = Theme.text(o.unit, { s = 11, col = p.muted })
+        value_w = math.max(value_w, unit:getSize().w)
+        table.insert(parts, unit)
+    end
+    parts.align = "center"
+    local value = VerticalGroup:new(parts)
+    local vw = math.max(o.value_w or px(56), value_w + px(12))
+    local hair = Theme.hair()
+    local sep_h = math.floor(ih / 2)
+    local row = HorizontalGroup:new{ align = "center",
+        button("−", o.on_minus, o.minus_enabled), -- U+2212 MINUS SIGN
+        Theme.rect(hair, sep_h, INK.gb),
+        CenterContainer:new{ dimen = Geom:new{ w = vw, h = ih }, value },
+        Theme.rect(hair, sep_h, INK.gb),
+        button("+", o.on_plus, o.plus_enabled),
+    }
+    return RoundedBox:new{
+        width = row:getSize().w + 2 * b, height = h,
+        radius = math.floor(h / 2),
+        bg = (p.style == "soft") and INK.white or p.pill_bg,
+        border = b, border_col = p.pill_border_col,
+        mask = o.mask,
+        row,
+    }
+end
+
+-- -------------------------------------------------------------------- track
+--[[--
+Paints a rounded progress track in the box (x, y, w, h). The visual bar is
+vertically centred and `bar_h` tall (default h).
+
+o = {
+  frac (0..1), bar_h, track, fill, ticks (list of 0..1 fractions),
+  tick_col, tick_fill_col, tick_h, knob (bool), knob_d, marker (0..1),
+  mirrored (bool), clear (background colour painted over the box first),
+}
+]]
+function Theme.paintTrack(bb, x, y, w, h, o)
+    if w <= 0 or h <= 0 then return end
+    local p = o.palette or Theme.palette()
+    if o.clear then Theme.fillRect(bb, x, y, w, h, o.clear) end
+    local bar_h = math.max(1, math.min(o.bar_h or h, h))
+    local by = y + math.floor((h - bar_h) / 2)
+    local r = math.floor(bar_h / 2)
+    local frac = clamp(tonumber(o.frac) or 0, 0, 1)
+    local function xAt(f)
+        f = clamp(f, 0, 1)
+        if o.mirrored then f = 1 - f end
+        return x + math.floor(f * w + 0.5)
+    end
+    Theme.fillRounded(bb, x, by, w, bar_h, o.track or p.track, r)
+    local fw = math.floor(frac * w + 0.5)
+    if fw > 0 then
+        fw = math.max(fw, math.min(w, bar_h))
+        local fx = o.mirrored and (x + w - fw) or x
+        Theme.fillRounded(bb, fx, by, fw, bar_h, o.fill or p.fill, r)
+    end
+    if o.ticks then
+        local tw = math.max(1, Theme.hair())
+        local th = math.min(h, o.tick_h or (bar_h + px(4)))
+        local ty = y + math.floor((h - th) / 2)
+        for _i, t in ipairs(o.ticks) do
+            if t > 0 and t < 1 then
+                local tx = xAt(t)
+                local filled = t <= frac
+                local col = filled and (o.tick_fill_col or INK.white) or (o.tick_col or p.tick)
+                -- Inside the filled part the tick only cuts the bar.
+                if filled then
+                    Theme.fillRect(bb, tx, by, tw, bar_h, col)
+                else
+                    Theme.fillRect(bb, tx, ty, tw, th, col)
+                end
+            end
+        end
+    end
+    if o.marker then
+        local d = math.max(3, math.floor(bar_h * 0.9))
+        local mx = xAt(o.marker) - math.floor(d / 2)
+        Theme.fillRounded(bb, mx, by + bar_h + px(3), d, d, o.marker_col or INK.g4, math.floor(d / 2))
+    end
+    if o.knob then
+        local d = math.min(h, o.knob_d or px(18))
+        local kx = xAt(frac) - math.floor(d / 2)
+        kx = clamp(kx, x - math.floor(d / 2), x + w - math.ceil(d / 2))
+        local ky = y + math.floor((h - d) / 2)
+        local ring = math.max(1, px(2))
+        Theme.fillRounded(bb, kx - ring, ky - ring, d + 2 * ring, d + 2 * ring, o.knob_ring or INK.white, math.floor(d / 2) + ring)
+        Theme.fillRounded(bb, kx, ky, d, d, o.knob_col or INK.black, math.floor(d / 2))
+    end
+end
+
+local Track = Widget:extend{ width = 0, height = 0, opts = nil }
+Theme.Track = Track
+
+function Track:getSize()
+    return Geom:new{ w = self.width, h = self.height }
+end
+
+function Track:paintTo(bb, x, y)
+    self.dimen = Geom:new{ x = x, y = y, w = self.width, h = self.height }
+    Theme.paintTrack(bb, x, y, self.width, self.height, self.opts or {})
+end
+
+--- A track widget. o: w, h (px), frac, palette, ticks, knob, marker, bar_h, mask.
+function Theme.track(o)
+    return Track:new{ width = o.w, height = o.h, opts = o }
+end
+
+return Theme

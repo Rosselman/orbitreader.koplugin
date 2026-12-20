@@ -1,0 +1,5 @@
+_reference/
+.DS_Store
+*.swp
+__pycache__/
+*.zip
