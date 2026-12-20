@@ -83,6 +83,16 @@ function Geom:combine(b)
     local y2 = math.max(self.y + self.h, b.y + b.h)
     return Geom:new{ x = x, y = y, w = x2 - x, h = y2 - y }
 end
+function Geom:contains(b)
+    return b ~= nil and b.x >= self.x and b.y >= self.y
+        and (b.x + b.w) <= (self.x + self.w) and (b.y + b.h) <= (self.y + self.h)
+end
+function Geom.boundingBox(boxes)
+    if not boxes or #boxes == 0 then return nil end
+    local res = Geom:new{ x = boxes[1].x, y = boxes[1].y, w = boxes[1].w, h = boxes[1].h }
+    for i = 2, #boxes do res = res:combine(boxes[i]) end
+    return res
+end
 
 local WidgetContainer = Widget:extend{}
 function WidgetContainer:getSize()
@@ -212,8 +222,20 @@ for _, n in ipairs({ "GRAY_1","GRAY_2","GRAY_3","GRAY_4","GRAY_5","GRAY_6","GRAY
                      "GRAY","GRAY_B","LIGHT_GRAY","GRAY_D","GRAY_E" }) do
     BB["COLOR_" .. n] = color(n)
 end
+BB.HIGHLIGHT_COLORS = {
+    red = "#FF3300", orange = "#FF8800", yellow = "#FFFF33", green = "#00AA66",
+    olive = "#88FF77", cyan = "#00FFEE", blue = "#0066FF", purple = "#EE00FF",
+}
 BB.isColor8 = function(c) return not c.rgb end
 BB.ColorRGB32 = function(r, g, b, a) return { rgb = true, r = r, g = g, b = b, a = a } end
+BB.colorFromString = function(hex)
+    hex = tostring(hex or ""):gsub("^#", "")
+    local r = tonumber(hex:sub(1, 2), 16) or 0
+    local g = tonumber(hex:sub(3, 4), 16) or 0
+    local b = tonumber(hex:sub(5, 6), 16) or 0
+    return BB.ColorRGB32(r, g, b, 255)
+end
+BB.gray = function(f) return color("gray:" .. tostring(f)) end
 
 local paint_calls = {}
 local FakeBB = {}
@@ -254,13 +276,20 @@ local powerd = {
 }
 local Device = {
     screen = Screen,
-    input = { group = { Back = { "Back" } } },
+    input = {
+        group = { Back = { "Back" } },
+        setClipboardText = function(t) rec("clipboard", t) end,
+        inhibitInputUntil = function(_, v) rec("inhibit_input", v) end,
+    },
     isTouchDevice = function() return true end,
     hasKeys = function() return false end,
     hasEinkScreen = function() return true end,
     isAndroid = function() return false end,
     hasFrontlight = function() return true end,
     hasWifiToggle = function() return true end,
+    hasClipboard = function() return true end,
+    canShareText = function() return true end,
+    doShareText = function(_, t) rec("share", t) end,
     hasColorScreen = function() return color_screen end,
     getPowerDevice = function() return powerd end,
     showLightDialog = function() rec("lightdialog") end,
@@ -323,6 +352,7 @@ G_reader_settings = {
 G_defaults = { readSetting = function(_, k)
     if k == "DTAP_ZONE_MENU" then return { x = 0, y = 0, w = 1, h = 1/8 } end
     if k == "DTAP_ZONE_MENU_EXT" then return { x = 1/4, y = 0, w = 2/4, h = 1/5 } end
+    if k == "DELAY_CLEAR_HIGHLIGHT_S" then return 0.5 end
 end }
 local settings_store = {}
 local LuaSettings = { open = function()
@@ -351,11 +381,364 @@ local ConfigDialog = {
     end,
 }
 
+-- Phase 3 strict stubs: time, util, ffi/util, Translator, ScrollHtmlWidget,
+-- ScrollTextWidget, ReaderHighlight (+ BookOrbitNoteStamp), ReaderDictionary,
+-- ReaderWikipedia, DictQuickLookup.
+local fake_time = 100
+local stamp_seq = 0
+local function nextStamp()
+    stamp_seq = stamp_seq + 1
+    return string.format("2026-12-20 10:%02d:%02d", math.floor(stamp_seq / 60), stamp_seq % 60)
+end
+local function deepCopyStub(v)
+    if type(v) ~= "table" then return v end
+    local t = {}
+    for k, x in pairs(v) do t[k] = deepCopyStub(x) end
+    return t
+end
+local function orderedPairs(t)
+    local keys = {}
+    for k in pairs(t or {}) do table.insert(keys, k) end
+    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+    local i = 0
+    return function()
+        i = i + 1
+        local k = keys[i]
+        if k ~= nil then return k, t[k] end
+    end
+end
+local util_stub = {
+    cleanupSelectedText = function(s) return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")) end,
+    tableDeepCopy = deepCopyStub,
+}
+local ffi_util_stub = {
+    orderedPairs = orderedPairs,
+    template = function(tmpl, ...)
+        local args = { ... }
+        return (tostring(tmpl):gsub("%%(%d)", function(i) return tostring(args[tonumber(i)] or "") end))
+    end,
+}
+local time_stub = { now = function() return fake_time end, s = function(v) return v end }
+local Translator_stub = {
+    showTranslation = function(_, text, detailed, src, dst, hl, idx)
+        rec("translate", text, hl, idx)
+    end,
+}
+
+local html_stats = { allocs = 0, frees = 0, active = {} }
+local text_stats = { allocs = 0, frees = 0, active = {} }
+
+local ScrollHtmlWidget = Widget:extend{}
+function ScrollHtmlWidget:init()
+    assert(type(self.dialog) == "table" and type(self.dialog.movable) == "table",
+        "ScrollHtmlWidget requires dialog.movable")
+    local _ = self.dialog.movable.alpha
+    assert(type(self.html_body) == "string", "ScrollHtmlWidget requires string html_body")
+    assert(type(self.width) == "number" and self.width > 0, "ScrollHtmlWidget requires width > 0")
+    assert(type(self.height) == "number" and self.height > 0, "ScrollHtmlWidget requires height > 0")
+    assert(type(self.default_font_size) == "number" and self.default_font_size > 0,
+        "ScrollHtmlWidget requires default_font_size > 0")
+    assert(type(self.css) == "string" and self.css:find("@page", 1, true) ~= nil,
+        "ScrollHtmlWidget css must include @page")
+    -- Check only our generated base CSS block (or full CSS when no raw dict css is tagged).
+    local check_css = self.css:gsub("/%* dict%-css %*/.*$", "")
+    assert(not check_css:find("%d+%.?%d*%s*px"), "CSS contains px unit: " .. check_css)
+    assert(not check_css:find("%d+%.?%d*%s*rem"), "CSS contains rem unit: " .. check_css)
+    local pages = math.max(1, math.ceil(#self.html_body / 160))
+    local sw = self
+    self.htmlbox_widget = {
+        page_number = 1,
+        page_count = pages,
+        unscheduled = false,
+        unscheduleClearHighlightAndRedraw = function(hb) hb.unscheduled = true end,
+        scheduleClearHighlightAndRedraw = function() rec("clear_dict_hl") end,
+        onTapText = function(_, _, ges)
+            local uri = sw.html_body:match('href="([^"]+)"')
+            if uri and sw.html_link_tapped_callback then
+                sw.html_link_tapped_callback({ uri = uri })
+                return true
+            end
+        end,
+        onHoldStartText = function() return true end,
+        onHoldPanText = function() return true end,
+        onHoldReleaseText = function(_, cb, ges)
+            if cb then cb((ges and ges.word) or "nested", 0.5); return true end
+        end,
+    }
+    html_stats.allocs = html_stats.allocs + 1
+    html_stats.active[self] = true
+end
+function ScrollHtmlWidget:getSize() return Geom:new{ w = self.width, h = self.height } end
+function ScrollHtmlWidget:paintTo(bb, x, y)
+    assert(not self._freed, "painted freed ScrollHtmlWidget")
+    self.dimen = Geom:new{ x = x, y = y, w = self.width, h = self.height }
+    rec("paint_html", self.htmlbox_widget.page_number, self.htmlbox_widget.page_count)
+end
+function ScrollHtmlWidget:scrollText(dir)
+    assert(type(self.dialog) == "table" and type(self.dialog.movable) == "table",
+        "ScrollHtmlWidget:scrollText requires dialog.movable")
+    local _ = self.dialog.movable.alpha
+    local hb = self.htmlbox_widget
+    hb.page_number = math.max(1, math.min(hb.page_count, hb.page_number + (dir or 1)))
+end
+function ScrollHtmlWidget:setTapScrollEnabled(b) self.tap_scroll = b end
+function ScrollHtmlWidget:free()
+    assert(not self._freed, "ScrollHtmlWidget double free")
+    assert(self.htmlbox_widget.unscheduled, "ScrollHtmlWidget freed without unscheduleClearHighlightAndRedraw()")
+    self._freed = true
+    html_stats.frees = html_stats.frees + 1
+    html_stats.active[self] = nil
+end
+
+local ScrollTextWidget = Widget:extend{}
+function ScrollTextWidget:init()
+    assert(type(self.dialog) == "table" and type(self.dialog.movable) == "table",
+        "ScrollTextWidget requires dialog.movable")
+    local _ = self.dialog.movable.alpha
+    assert(type(self.text) == "string", "ScrollTextWidget requires string text")
+    assert(type(self.face) == "table" and type(self.face.size) == "number",
+        "ScrollTextWidget requires face with numeric size")
+    local sw = self
+    -- Intentionally ignore self.bgcolor passed to :new{...}, matching stock ScrollTextWidget:init.
+    self.text_widget = {
+        bgcolor = BB.COLOR_WHITE,
+        virtual_line_num = 1,
+        unscheduled = false,
+        getVisLineCount = function() return math.max(1, math.floor(sw.height / 24)) end,
+        getAllLineCount = function()
+            local lines = 0
+            for part in (sw.text .. "\n"):gmatch("([^\n]*)\n") do
+                lines = lines + math.max(1, math.ceil(#part / 45))
+            end
+            return math.max(1, lines)
+        end,
+        unscheduleClearHighlightAndRedraw = function(tb) tb.unscheduled = true end,
+        scheduleClearHighlightAndRedraw = function() rec("clear_dict_hl") end,
+        onHoldStartText = function() return true end,
+        onHoldPanText = function() return true end,
+        onHoldReleaseText = function(_, cb, ges)
+            if cb then cb((ges and ges.word) or "nested", 0.5); return true end
+        end,
+    }
+    text_stats.allocs = text_stats.allocs + 1
+    text_stats.active[self] = true
+end
+function ScrollTextWidget:getSize() return Geom:new{ w = self.width, h = self.height } end
+function ScrollTextWidget:paintTo(bb, x, y)
+    assert(not self._freed, "painted freed ScrollTextWidget")
+    self.dimen = Geom:new{ x = x, y = y, w = self.width, h = self.height }
+    rec("paint_text", self.text_widget.virtual_line_num, self.text_widget.bgcolor)
+end
+function ScrollTextWidget:scrollText(dir)
+    assert(type(self.dialog) == "table" and type(self.dialog.movable) == "table",
+        "ScrollTextWidget:scrollText requires dialog.movable")
+    local _ = self.dialog.movable.alpha
+    local tb = self.text_widget
+    local vis = tb:getVisLineCount()
+    local total = tb:getAllLineCount()
+    local max_top = math.max(1, math.floor((total - 1) / vis) * vis + 1)
+    tb.virtual_line_num = math.max(1, math.min(max_top, tb.virtual_line_num + (dir or 1) * vis))
+end
+function ScrollTextWidget:setTapScrollEnabled(b) self.tap_scroll = b end
+function ScrollTextWidget:free()
+    if self._freed then return end
+    self._freed = true
+    text_stats.frees = text_stats.frees + 1
+    text_stats.active[self] = nil
+end
+
+local ReaderHighlight = Widget:extend{}
+ReaderHighlight.highlight_colors = {
+    { "Red", "red" }, { "Orange", "orange" }, { "Yellow", "yellow" }, { "Green", "green" },
+    { "Olive", "olive" }, { "Cyan", "cyan" }, { "Blue", "blue" }, { "Purple", "purple" }, { "Gray", "gray" },
+}
+function ReaderHighlight:getHighlightColorCode(color_name, force_orig, honor_night_mode)
+    local cc = not force_orig and self.custom_colors and self.custom_colors[color_name] and self.custom_colors[color_name].code
+        or BB.HIGHLIGHT_COLORS[color_name]
+    if cc and honor_night_mode and Screen.night_mode then
+        local r, g, b = cc:match("#(..)(..)(..)")
+        return string.format("#%02x%02x%02x", 255 - tonumber(r, 16), 255 - tonumber(g, 16), 255 - tonumber(b, 16))
+    end
+    return cc
+end
+function ReaderHighlight:onShowHighlightMenu(index) rec("stock_hl_menu", index) end
+function ReaderHighlight:showHighlightDialog(index) rec("stock_hl_dialog", index) end
+function ReaderHighlight:showHighlightNoteOrDialog(index)
+    local item = self.ui.annotation.annotations[index]
+    if item and item.note then rec("stock_hl_note_viewer", index) else self:showHighlightDialog(index) end
+end
+function ReaderHighlight:writePdfAnnotation(action, item, content) rec("pdf_annot", action, item, content) end
+function ReaderHighlight:saveHighlight(extend_to_sentence)
+    local sel = self.selected_text
+    if not (sel and sel.pos0 and sel.pos1) then return nil end
+    if self.ui.rolling and extend_to_sentence and self.ui.document.extendXPointersToSentenceSegment then
+        local ext = self.ui.document:extendXPointersToSentenceSegment(sel.pos0, sel.pos1)
+        if ext then
+            -- Replicate older KOReader pitfall if caller didn't pre-preserve: replace selected_text!
+            sel = { pos0 = ext.pos0, pos1 = ext.pos1, text = ext.text }
+            self.selected_text = sel
+        end
+    end
+    local item = {
+        pos0 = sel.pos0, pos1 = sel.pos1,
+        text = util_stub.cleanupSelectedText(sel.text),
+        drawer = sel.drawer or self.view.highlight.saved_drawer,
+        color = sel.color or self.view.highlight.saved_color,
+        note = sel.note,
+        page = self.ui.paging and sel.pos0.page or sel.pos0,
+        chapter = "Chapter 1",
+    }
+    local idx = self.ui.annotation:addItem(item)
+    self.ui:handleEvent(Event:new("AnnotationsModified", { item, nb_highlights_added = 1, index_modified = idx }))
+    rec("save_highlight", idx, item.color, item.drawer)
+    return idx
+end
+function ReaderHighlight:applyHighlightChanges(item)
+    if self.ui.paging then
+        self:writePdfAnnotation("delete", item)
+        self:writePdfAnnotation("save", item)
+        if item.note then self:writePdfAnnotation("content", item, item.note) end
+    end
+    UIManager:setDirty(self.dialog, "ui")
+    self.ui:handleEvent(Event:new("AnnotationsModified", { item }))
+    rec("apply_highlight_changes", item.color, item.drawer)
+end
+function ReaderHighlight:deleteHighlight(index)
+    local item = self.ui.annotation.annotations[index]
+    self:writePdfAnnotation("delete", item)
+    self.ui.bookmark:removeItemByIndex(index)
+    UIManager:setDirty(self.dialog, "ui")
+    rec("delete_highlight", index)
+end
+function ReaderHighlight:editNote(index, is_new, text)
+    local item = self.ui.annotation.annotations[index]
+    if not item then return end
+    local new_text = text or self._next_note_text or "Edited note"
+    local flipped = (item.note == nil) ~= (new_text == nil)
+    item.note = new_text
+    self:writePdfAnnotation("content", item, new_text or "")
+    if flipped then
+        self.ui:handleEvent(Event:new("AnnotationsModified", { item, nb_notes_added = 1 }))
+    else
+        self.ui.annotation:onAnnotationsModified({ item })
+    end
+    rec("edit_note", index, new_text, is_new)
+end
+function ReaderHighlight:addNote(text)
+    local idx = self:saveHighlight(true)
+    self:clear()
+    if idx then self:editNote(idx, true, text) end
+end
+function ReaderHighlight:getClearId()
+    self.clear_id = (self.clear_id or 0) + 1
+    return self.clear_id
+end
+function ReaderHighlight:clear(clear_id)
+    if clear_id and clear_id ~= self.clear_id then return false end
+    self.clear_id = nil
+    self.is_word_selection = false
+    -- Exact stock guard: no-ops when hold_pos is nil!
+    if self.hold_pos then
+        self.hold_pos = nil
+        self.selected_text = nil
+        UIManager:setDirty(self.dialog, "ui")
+        rec("hl_clear")
+        return true
+    end
+    return false
+end
+function ReaderHighlight:onClose(keep_highlight)
+    if self.highlight_dialog then
+        UIManager:close(self.highlight_dialog)
+        self.highlight_dialog = nil
+    end
+    if not keep_highlight then self:clear() end
+end
+function ReaderHighlight:getHighlightVisibleBoxes(index)
+    return self.view.highlight.visible_boxes[index]
+end
+function ReaderHighlight:lookupDict(index)
+    local sel = self.selected_text
+    if sel then
+        local boxes = index and self:getHighlightVisibleBoxes(index) or (sel.sboxes or sel.pboxes)
+        self.ui.dictionary:onLookupWord(util_stub.cleanupSelectedText(sel.text), false, boxes, self)
+    end
+end
+function ReaderHighlight:lookupWikipedia()
+    local sel = self.selected_text
+    if sel then
+        self.ui.wikipedia:onLookupWikipedia(util_stub.cleanupSelectedText(sel.text), false, sel.sboxes)
+    end
+end
+function ReaderHighlight:onHighlightSearch()
+    if self.highlight_dialog then
+        UIManager:close(self.highlight_dialog)
+        self.highlight_dialog = nil
+    end
+    if self.selected_text then self.ui.search:searchText(util_stub.cleanupSelectedText(self.selected_text.text)) end
+end
+function ReaderHighlight:translate(index)
+    local text = self.selected_text and self.selected_text.text or ""
+    Translator_stub:showTranslation(text, true, nil, nil, self, index)
+end
+function ReaderHighlight:startSelection(index) rec("start_selection", index) end
+
+local DictQuickLookup = { window_list = {} }
+local ReaderDictionary = Widget:extend{}
+function ReaderDictionary:dismissLookupInfo()
+    if self.lookup_progress_msg then
+        rec("dismiss_msg_norefresh", self.lookup_progress_msg.no_refresh_on_close == true)
+        UIManager:close(self.lookup_progress_msg)
+        self.lookup_progress_msg = nil
+    end
+    rec("dismiss_lookup_info", self.is_wiki and "wiki" or "dict")
+end
+function ReaderDictionary:showDict(word, results, boxes, link, dict_close_callback)
+    self:dismissLookupInfo()
+    rec("stock_show_dict", self.is_wiki and "wiki" or "dict", word)
+end
+function ReaderDictionary:onLookupWord(word, is_sane, boxes, highlight, link, close_cb)
+    self.highlight = highlight
+    self._lookup_start_time = self._force_start_time or fake_time
+    self._force_start_time = nil
+    self.lookup_progress_msg = {
+        getVisibleArea = function() return Geom:new{ x = 200, y = 1200, w = 200, h = 60 } end,
+    }
+    UIManager:show(self.lookup_progress_msg)
+    local results = self.next_results or { { dict = "WordNet", word = word, definition = "Short plain definition." } }
+    self.next_results = nil
+    return self:showDict(word, results, boxes, link, close_cb)
+end
+function ReaderDictionary:onHtmlDictionaryLinkTapped(dict, link)
+    self.highlight = nil
+    self._lookup_start_time = fake_time
+    local w = link and link.uri and link.uri:gsub("^bword://", "") or "link"
+    local results = self.link_results or { { dict = dict or "HTML Dict", word = w, definition = "Linked definition for " .. w } }
+    self.link_results = nil
+    return self:showDict(w, results)
+end
+local ReaderWikipedia = ReaderDictionary:extend{ is_wiki = true }
+function ReaderWikipedia:onLookupWikipedia(word, is_sane, boxes, fullpage, lang, close_cb)
+    self._lookup_start_time = fake_time
+    self.lookup_progress_msg = {
+        getVisibleArea = function() return Geom:new{ x = 200, y = 1200, w = 200, h = 60 } end,
+    }
+    UIManager:show(self.lookup_progress_msg)
+    local results = self.next_results or { {
+        dict = "Wikipedia " .. (lang or "en"):upper(), word = word,
+        definition = string.rep("Wiki paragraph text for testing pagination. ", 18),
+        is_wiki_fullpage = fullpage == true, lang = lang or "en",
+    } }
+    self.next_results = nil
+    return self:showDict(word, results, boxes, nil, close_cb)
+end
+
 local pluginloader_instance = nil
 local stubs = {
     ["ffi/blitbuffer"] = BB, ["device"] = Device, ["ui/geometry"] = Geom, ["ui/uimanager"] = UIManager,
     ["ui/event"] = Event, ["ui/font"] = { getFace = function(_, f, s) return { file = f, size = s } end },
     ["ui/gesturerange"] = Widget:extend{},
+    ["ffi/util"] = ffi_util_stub, ["util"] = util_stub, ["ui/time"] = time_stub, ["ui/translator"] = Translator_stub,
     ["ui/widget/widget"] = Widget, ["ui/widget/container/widgetcontainer"] = WidgetContainer,
     ["ui/widget/container/inputcontainer"] = InputContainer,
     ["ui/widget/container/centercontainer"] = CenterContainer,
@@ -363,10 +746,15 @@ local stubs = {
     ["ui/widget/horizontalgroup"] = HorizontalGroup, ["ui/widget/verticalgroup"] = VerticalGroup,
     ["ui/widget/horizontalspan"] = HorizontalSpan, ["ui/widget/verticalspan"] = VerticalSpan,
     ["ui/widget/textwidget"] = TextWidget, ["ui/widget/iconwidget"] = IconWidget,
+    ["ui/widget/scrollhtmlwidget"] = ScrollHtmlWidget, ["ui/widget/scrolltextwidget"] = ScrollTextWidget,
+    ["ui/widget/dictquicklookup"] = DictQuickLookup,
     ["ui/widget/infomessage"] = Widget:extend{ init = function(self) rec("info", self.text) end },
     ["ui/widget/menu"] = Widget:extend{ init = function(self) rec("menu", self.item_table) end },
     ["ui/widget/configdialog"] = ConfigDialog,
     ["apps/reader/modules/readerconfig"] = ReaderConfig,
+    ["apps/reader/modules/readerhighlight"] = ReaderHighlight,
+    ["apps/reader/modules/readerdictionary"] = ReaderDictionary,
+    ["apps/reader/modules/readerwikipedia"] = ReaderWikipedia,
     ["ui/bidi"] = { mirroredUILayout = function() return false end },
     ["ui/network/manager"] = { isWifiOn = function() return true end },
     ["datastorage"] = { getSettingsDir = function() return "/tmp" end },
@@ -535,6 +923,11 @@ local function makeUI(o)
         getPageCount = function() return ui.total end,
         getCurrentPage = function() return ui.current end,
         getPageFromXPointer = function(_, xp) return tonumber(xp:match("(%d+)")) end,
+        extendXPointersToSentenceSegment = function(_, p0, p1)
+            return { pos0 = tostring(p0) .. ":ext", pos1 = tostring(p1) .. ":ext", text = "Extended sentence." }
+        end,
+        getScreenBoxesFromPositions = function() return { { x = 100, y = 300, w = 400, h = 30 } } end,
+        getEPubCFIRangeFromXPointers = function() return "epubcfi(/6/2)" end,
     }
     ui.doc_props = { display_title = "A Book" }
     ui.rolling = {}
@@ -553,12 +946,94 @@ local function makeUI(o)
         isPageBookmarked = function() return ui.bookmarked end,
         onToggleBookmark = function() ui.bookmarked = not ui.bookmarked; rec("togglebookmark") end,
         onShowBookmark = function() rec("showbookmarks") end,
+        removeItemByIndex = function(_, idx)
+            local item = table.remove(ui.annotation.annotations, idx)
+            if item then ui:handleEvent(Event:new("AnnotationsModified", { item, index_modified = -idx })) end
+            return item
+        end,
     }
-    ui.search = { onShowFulltextSearchInput = function() rec("search") end }
+    ui.annotation = {
+        annotations = {},
+        addItem = function(self, item)
+            item.datetime = item.datetime or nextStamp()
+            table.insert(self.annotations, item)
+            return #self.annotations
+        end,
+        onAnnotationsModified = function(_, items)
+            if items and items[1] and (items.index_modified == nil or items.modify_datetime) then
+                items[1].datetime_updated = nextStamp()
+            end
+        end,
+    }
+    ui.search = {
+        onShowFulltextSearchInput = function() rec("search") end,
+        searchText = function(_, t) rec("search_text", t) end,
+    }
     ui.link = { location_stack = {} }
     function ui.link:getCurrentLocation() return { xpointer = "/body/p" .. ui.current } end
     function ui.link:addCurrentLocationToStack(loc) table.insert(self.location_stack, loc) end
-    ui.highlight = {}
+    ui.view = { footer = makeFooter(), footer_visible = true,
+        highlight = { saved_drawer = "lighten", saved_color = "yellow", visible_boxes = {} },
+        pageToScreenTransform = function(_, _, box)
+            if not box or box.offscreen then return nil end
+            return { x = box.x + 10, y = box.y + 20, w = box.w, h = box.h }
+        end,
+    }
+    ui.view.footer.view = ui.view
+    ui.view.footer.ui = ui
+    ui.highlight = ReaderHighlight:new{
+        ui = ui, view = ui.view, document = ui.document, dialog = ui, custom_colors = {},
+        _highlight_buttons = {
+            ["01_select"] = function(this, idx) return { text = idx and "Extend" or "Select", callback = function() this:startSelection(idx); this:onClose() end } end,
+            ["02_highlight"] = function(this) return { text = "Highlight", enabled = this.hold_pos ~= nil, callback = function() this:saveHighlight(true); this:clear() end } end,
+            ["03_copy"] = function(this) return { text = "Copy", callback = function() Device.input.setClipboardText(this.selected_text.text); this:onClose(true) end } end,
+            ["04_add_note"] = function(this) return { text = "Add note", enabled = this.hold_pos ~= nil, callback = function() this:addNote() end } end,
+            ["05_wikipedia"] = function(this) return { text = "Wikipedia", callback = function() this:lookupWikipedia() end } end,
+            ["06_dictionary"] = function(this, idx) return { text = "Dictionary", callback = function() this:lookupDict(idx); this:onClose(true) end } end,
+            ["07_translate"] = function(this, idx) return { text = "Translate", callback = function() this:translate(idx) end } end,
+            ["08_share_text"] = function(this) return { text = "Share Text", callback = function() Device:doShareText(this.selected_text.text); this:onClose() end } end,
+            ["12_search"] = function(this) return { text = "Search", callback = function() this:onHighlightSearch() end } end,
+            ["13_xray"] = function(this) return { text = "X-Ray", callback = function() rec("xray", this.selected_text and this.selected_text.text); this:onClose() end } end,
+        },
+    }
+    -- Install BookOrbitNoteStamp replica on ui.highlight.writePdfAnnotation.
+    local orig_wpa = ui.highlight.writePdfAnnotation
+    ui.highlight.writePdfAnnotation = function(self, action, item, content)
+        if action == "content" and type(item) == "table" and item.drawer then
+            item.datetime_updated = nextStamp()
+            rec("notestamp", item, content)
+        end
+        return orig_wpa(self, action, item, content)
+    end
+    ui.dictionary = ReaderDictionary:new{
+        ui = ui, view = ui.view, dialog = ui, quick_dismiss_before_delay = 3,
+        _dict_buttons = {
+            vocabulary = {
+                id = "vocabulary",
+                text = "Add to vocab",
+                show_func = function() return true end,
+                enable_func = function() return true end,
+                callback = function(popup)
+                    local b = popup.button_table:getButtonById("vocabulary")
+                    assert(b, "button_table:getButtonById('vocabulary') must exist")
+                    b:setText("✓ In Vocab")
+                    b:disable()
+                    b:refresh()
+                    rec("vocab_cb", popup.lookupword)
+                end,
+            },
+            ["20_custom"] = {
+                id = "20_custom",
+                text = "Send to Anki",
+                show_func = function() return true end,
+                enable_func = function() return true end,
+                callback = function(popup) rec("custom_dict_btn", popup.word) end,
+            },
+        },
+    }
+    ui.wikipedia = ReaderWikipedia:new{
+        ui = ui, view = ui.view, dialog = ui, quick_dismiss_before_delay = 3,
+    }
     ui.font = { font_face = "Noto Serif", face_table = {
         { text = "Font settings", sub_item_table = {} },
         { text = "Noto Serif", menu_item_id = "Noto Serif", callback = function() rec("setfont", "Noto Serif") end },
@@ -567,9 +1042,6 @@ local function makeUI(o)
     ui.menu = makeMenuClass(ui):new{}
     ui.menu.registerToMainMenu = function() rec("registermenu") end
     ui.config = ReaderConfig:new{ options = CreOptions, configurable = ui.document.configurable }
-    ui.view = { footer = makeFooter(), footer_visible = true }
-    ui.view.footer.view = ui.view
-    ui.view.footer.ui = ui
     function ui:registerTouchZones(zones)
         for _, z in ipairs(zones) do
             if self._zones[z.id] then self.touch_zone_dg:removeNode(z.id) end
@@ -598,6 +1070,12 @@ local function makeUI(o)
             self.document.configurable[a[1]] = a[2]
         elseif name == "ShowConfigMenu" then
             if self.config then return self.config:onShowConfigMenu() end
+        elseif name == "AnnotationsModified" then
+            if self.annotation then self.annotation:onAnnotationsModified(a[1]) end
+        elseif name == "LookupWord" then
+            if self.dictionary then return self.dictionary:onLookupWord(unpack(a, 1, ev.argc)) end
+        elseif name == "LookupWikipedia" then
+            if self.wikipedia then return self.wikipedia:onLookupWikipedia(unpack(a, 1, ev.argc)) end
         end
         if self.handlers[name] then return self.handlers[name](unpack(a, 1, ev.argc)) end
         return true
@@ -621,6 +1099,11 @@ local function reset()
     gsettings_writes = 0
     color_screen = false
     pluginloader_instance = nil
+    fake_time = 100
+    Screen.night_mode = false
+    html_stats.allocs, html_stats.frees, html_stats.active = 0, 0, {}
+    text_stats.allocs, text_stats.frees, text_stats.active = 0, 0, {}
+    DictQuickLookup.window_list = {}
 end
 
 local Theme = require("orbit_theme")
@@ -1332,17 +1815,392 @@ test("Footer: colour accent on colour screens, ticks cached per ToC", function()
     Footer.disable(ui)
 end)
 
+-- ------------------------------------------------------------- Phase 3B
+local OrbitHighlight = require("orbit_highlight")
+local OrbitDict = require("orbit_dict")
+
+local function tapHit(widget, kind, pred)
+    for _, h in ipairs(widget.hits or {}) do
+        if h.action and h.action.kind == kind and (not pred or pred(h.action)) and h.dimen then
+            local pos = { x = h.dimen.x + math.floor(h.dimen.w / 2), y = h.dimen.y + math.floor(h.dimen.h / 2) }
+            if widget.onOrbitHlTap then
+                widget:onOrbitHlTap(nil, { pos = pos })
+            elseif widget.onOrbitDictTap then
+                widget:onOrbitDictTap(nil, { pos = pos })
+            end
+            return true
+        end
+    end
+    return false
+end
+
+local function newSelection(ui, y)
+    ui.highlight.hold_pos = { x = 120, y = y or 900, page = ui.current }
+    ui.highlight.selected_text = {
+        text = "  serendipity  ",
+        pos0 = "/body/p10/1",
+        pos1 = "/body/p10/2",
+        sboxes = { { x = 120, y = y or 900, w = 220, h = 30 } },
+    }
+end
+
+local function activeHtmlCount()
+    local n = 0
+    for _ in pairs(html_stats.active) do n = n + 1 end
+    return n
+end
+
+test("Highlight: new selection places card clear, toggles style, saves preserving color across sentence extension", function()
+    reset()
+    color_screen = true
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+    truthy(OrbitHighlight.isEnabled(ui))
+    newSelection(ui, 950)
+    ui.highlight:onShowHighlightMenu()
+    local card = ui.highlight.highlight_dialog
+    truthy(card and UIManager:isWidgetShown(card), "card shown")
+    card:paintTo(newBB(), 0, 0)
+    -- Lower-half selection -> card placed above selection.
+    truthy(card.card_rect.y + card.card_rect.h <= 950, "placed above lower-half selection")
+    -- Cycle style Fill -> Line (underscore).
+    truthy(tapHit(card, "style"))
+    eq(card.pending_drawer, "underscore")
+    card:paintTo(newBB(), 0, 0)
+    -- 1-tap green swatch saves with green + underscore despite sentence extension returning fresh table.
+    truthy(tapHit(card, "swatch", function(a) return a.color == "green" end))
+    eq(#ui.annotation.annotations, 1)
+    local saved = ui.annotation.annotations[1]
+    eq(saved.color, "green", "color preserved across sentence extension")
+    eq(saved.drawer, "underscore", "drawer preserved across sentence extension")
+    truthy(saved.pos0:find(":ext", 1, true), "sentence extension ran")
+    eq(ui.view.highlight.saved_color, "green")
+    eq(ui.view.highlight.saved_drawer, "underscore")
+    eq(ui.highlight.highlight_dialog, nil, "closed after save")
+    eq(ui.highlight.selected_text, nil, "selection cleared")
+    -- Upper-half selection places card below; monochrome renders cleanly.
+    color_screen = false
+    newSelection(ui, 120)
+    ui.highlight:onShowHighlightMenu()
+    card = ui.highlight.highlight_dialog
+    card:paintTo(newBB(), 0, 0)
+    truthy(card.card_rect.y >= 150, "placed below upper-half selection")
+    -- Outside-tap cancel clears selection.
+    card:onOrbitHlTap(nil, { pos = { x = 500, y = 1300 } })
+    eq(ui.highlight.highlight_dialog, nil)
+    eq(ui.highlight.selected_text, nil)
+    eq(ui.highlight.hold_pos, nil)
+end)
+
+test("Highlight: handoffs (Copy, Define, Note, Translate, overflow 3rd-party, Stock) preserve invariants", function()
+    reset()
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+
+    -- Copy
+    newSelection(ui, 900)
+    ui.highlight:onShowHighlightMenu()
+    ui.highlight.highlight_dialog:paintTo(newBB(), 0, 0)
+    truthy(tapHit(ui.highlight.highlight_dialog, "copy"))
+    eq(last("clipboard")[1], "serendipity")
+    eq(ui.highlight.selected_text, nil, "cleared after copy")
+
+    -- Define keeps selected_text alive into dictionary popup.
+    newSelection(ui, 900)
+    ui.highlight:onShowHighlightMenu()
+    ui.highlight.highlight_dialog:paintTo(newBB(), 0, 0)
+    truthy(tapHit(ui.highlight.highlight_dialog, "define"))
+    local dp = OrbitDict.current(ui)
+    truthy(dp, "dict popup opened")
+    truthy(dp.highlight == ui.highlight, "root highlight handed off")
+    truthy(ui.highlight.selected_text ~= nil, "selected_text survived Define")
+    dp:onClose(true)
+
+    -- Note on new selection saves + opens editNote(idx, true) hitting BookOrbitNoteStamp.
+    newSelection(ui, 900)
+    ui.highlight._next_note_text = "My first note"
+    ui.highlight:onShowHighlightMenu()
+    ui.highlight.highlight_dialog:paintTo(newBB(), 0, 0)
+    truthy(tapHit(ui.highlight.highlight_dialog, "note"))
+    local ann = ui.annotation.annotations[#ui.annotation.annotations]
+    eq(ann.note, "My first note")
+    truthy(count("notestamp") >= 1, "BookOrbitNoteStamp hit on note save")
+    truthy(ann.datetime_updated ~= nil, "datetime_updated stamped")
+
+    -- Translate handoff via overflow closes dialog while keeping selected_text for Translator.
+    newSelection(ui, 900)
+    ui.highlight:onShowHighlightMenu()
+    ui.highlight.highlight_dialog:paintTo(newBB(), 0, 0)
+    truthy(tapHit(ui.highlight.highlight_dialog, "overflow"))
+    ui.highlight.highlight_dialog:paintTo(newBB(), 0, 0)
+    truthy(tapHit(ui.highlight.highlight_dialog, "hl_button", function(a) return a.key == "07_translate" end))
+    local tr = last("translate")
+    truthy(tr and tr[2] == ui.highlight, "translator received ui.highlight")
+    eq(ui.highlight.highlight_dialog, nil, "dialog closed for translator")
+    truthy(ui.highlight.selected_text ~= nil, "selected_text kept alive for Add to note")
+    ui.highlight:clear()
+
+    -- 3rd-party button ("13_xray") and Stock escape hatch.
+    newSelection(ui, 900)
+    ui.highlight:onShowHighlightMenu()
+    local card = ui.highlight.highlight_dialog
+    card:paintTo(newBB(), 0, 0)
+    truthy(tapHit(card, "overflow"))
+    card:paintTo(newBB(), 0, 0)
+    truthy(tapHit(card, "hl_button", function(a) return a.key == "13_xray" end))
+    eq(last("xray")[1], "  serendipity  ")
+
+    newSelection(ui, 900)
+    ui.highlight:onShowHighlightMenu()
+    card = ui.highlight.highlight_dialog
+    card:paintTo(newBB(), 0, 0)
+    truthy(tapHit(card, "overflow"))
+    card:paintTo(newBB(), 0, 0)
+    truthy(tapHit(card, "stock"))
+    eq(count("stock_hl_menu"), 1)
+    ui.highlight:clear()
+end)
+
+test("Highlight: existing highlight (with/without note), live recolor/style stamps datetime_updated, delete, cancel cleans temp copy", function()
+    reset()
+    color_screen = true
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+    local idx = ui.annotation:addItem({
+        pos0 = "/body/p5/1", pos1 = "/body/p5/2", text = "existing phrase",
+        color = "cyan", drawer = "lighten", note = "Existing note text here", chapter = "Ch 1",
+    })
+    ui.view.highlight.visible_boxes[idx] = { { x = 80, y = 400, w = 300, h = 28 } }
+    local item = ui.annotation.annotations[idx]
+    eq(item.datetime_updated, nil)
+
+    -- showHighlightNoteOrDialog intercepted directly (no stock TextViewer!).
+    ui.highlight:showHighlightNoteOrDialog(idx)
+    eq(count("stock_hl_note_viewer"), 0)
+    local card = ui.highlight.highlight_dialog
+    truthy(card and UIManager:isWidgetShown(card))
+    card:paintTo(newBB(), 0, 0)
+    -- Custom "cyan" substituted into swatches list.
+    local has_cyan = false
+    for _, c in ipairs(card:swatchList()) do if c == "cyan" then has_cyan = true end end
+    truthy(has_cyan, "cyan swatch shown")
+
+    -- Live recolor calls applyHighlightChanges -> AnnotationsModified -> datetime_updated.
+    truthy(tapHit(card, "swatch", function(a) return a.color == "green" end))
+    eq(item.color, "green")
+    truthy(item.datetime_updated ~= nil, "recolor bumped datetime_updated")
+    local stamp1 = item.datetime_updated
+    card:paintTo(newBB(), 0, 0)
+    truthy(tapHit(card, "style"))
+    eq(item.drawer, "underscore")
+    truthy(item.datetime_updated ~= stamp1, "style swap bumped datetime_updated")
+    truthy(UIManager:isWidgetShown(card), "card stayed open for live edits")
+
+    -- Outside-tap cancel on existing highlight clears temp selected_text even though hl.hold_pos is nil.
+    card:ensureTempSelection()
+    truthy(ui.highlight.selected_text ~= nil)
+    card:onOrbitHlTap(nil, { pos = { x = 500, y = 1300 } })
+    eq(ui.highlight.selected_text, nil, "temp selected_text cleared on cancel")
+
+    -- Inline note preview tap opens editNote and hits BookOrbitNoteStamp.
+    ui.highlight:showHighlightNoteOrDialog(idx)
+    card = ui.highlight.highlight_dialog
+    card:paintTo(newBB(), 0, 0)
+    clearLog()
+    ui.highlight._next_note_text = "Rewritten note"
+    truthy(tapHit(card, "edit_note"))
+    eq(item.note, "Rewritten note")
+    eq(count("notestamp"), 1, "BookOrbitNoteStamp stamped rewrite")
+
+    -- Delete removes item and emits AnnotationsModified with index_modified = -idx.
+    ui.highlight:showHighlightDialog(idx)
+    card = ui.highlight.highlight_dialog
+    card:paintTo(newBB(), 0, 0)
+    truthy(tapHit(card, "delete"))
+    eq(#ui.annotation.annotations, 0)
+    eq(count("delete_highlight"), 1)
+    eq(ui.highlight.selected_text, nil)
+end)
+
+test("Highlight hook: enable/disable restores exact rawget slots", function()
+    reset()
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+    truthy(rawget(ui.highlight, "onShowHighlightMenu") ~= nil)
+    truthy(rawget(ui.highlight, "showHighlightDialog") ~= nil)
+    truthy(rawget(ui.highlight, "showHighlightNoteOrDialog") ~= nil)
+    plugin:setSetting("highlight_menu", false); plugin:onSettingChanged("highlight_menu")
+    eq(rawget(ui.highlight, "onShowHighlightMenu"), nil)
+    eq(rawget(ui.highlight, "showHighlightDialog"), nil)
+    eq(rawget(ui.highlight, "showHighlightNoteOrDialog"), nil)
+    ui.highlight:onShowHighlightMenu()
+    eq(count("stock_hl_menu"), 1)
+    eq(gsettings_writes, 0)
+end)
+
+test("Dict: compact card, Expand to sheet, Soft bgcolor, VocabBuilder shim, dismissLookupInfo & clear_id", function()
+    reset()
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:setSetting("card_style", "soft")
+    plugin:onReaderReady()
+    ui.highlight.hold_pos = { x = 100, y = 200, page = 10 }
+    ui.highlight.selected_text = { text = "ephemeral", pos0 = "/body/p1", pos1 = "/body/p2" }
+    ui.dictionary.next_results = {
+        { dict = "WordNet", word = "ephemeral", definition = "/ɪˈfɛmərəl/ Lasting for a very short time." },
+    }
+    ui.dictionary._force_start_time = 100
+    fake_time = 105 -- simulate 5s lookup (>3s threshold) so inhibitInputUntil fires
+    ui.dictionary:onLookupWord("ephemeral", false, { { x = 100, y = 200, w = 140, h = 28 } }, ui.highlight)
+    local dp = OrbitDict.current(ui)
+    truthy(dp and UIManager:isWidgetShown(dp), "dict popup shown")
+    eq(dp.is_compact, true, "short plain text opens compact card")
+    eq(count("dismiss_lookup_info"), 1, "dismissLookupInfo always called")
+    eq(last("inhibit_input")[1], true, "slow lookup inhibits input")
+    -- Soft card propagates bgcolor to inner text_widget despite ScrollTextWidget dropping it!
+    eq(dp.scroll_widget.text_widget.bgcolor, Theme.INK.ge, "Soft card bgcolor applied")
+    dp:paintTo(newBB(), 0, 0)
+
+    -- Expand in-place promotes to bottom sheet.
+    truthy(tapHit(dp, "expand"))
+    eq(dp.expanded, true)
+    eq(dp.is_compact, false, "promoted to bottom sheet")
+    dp:paintTo(newBB(), 0, 0)
+
+    -- VocabBuilder callback mutates button via button_table:getButtonById('vocabulary').
+    truthy(tapHit(dp, "vocab"))
+    eq(last("vocab_cb")[1], "ephemeral")
+    eq(dp._btn_overrides.vocabulary.text, "✓ In Vocab")
+    eq(dp._btn_overrides.vocabulary.enabled, false)
+
+    -- Close schedules highlight:clear(clear_id).
+    dp:onClose()
+    eq(OrbitDict.current(ui), nil)
+    truthy(ui.highlight.selected_text ~= nil, "delayed clear")
+    UIManager:runScheduled()
+    eq(ui.highlight.selected_text, nil, "cleared after scheduled delay")
+    eq(activeHtmlCount(), 0)
+end)
+
+test("Dict: HTML dict switching, page flip reuse, CSS safety, cascade breadcrumb push/pop & zero leaks", function()
+    reset()
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+    local html1 = '<p>First entry with <a href="bword://cosmos">cosmos</a> link. ' .. string.rep("Long text. ", 25) .. '</p>'
+    local html2 = '<p>Second HTML dictionary entry.</p>'
+    ui.dictionary.next_results = {
+        { dict = "Oxford", word = "universe", definition = html1, is_html = true, css = "p { font-size: 14px; }" },
+        { dict = "Collins", word = "universe", definition = html2, is_html = true },
+    }
+    ui.dictionary:onLookupWord("universe", false, nil, nil)
+    local dp = OrbitDict.current(ui)
+    truthy(dp and not dp.is_compact, "HTML opens as bottom sheet")
+    eq(dp.scroll_widget.htmlbox_widget.page_count > 1, true, "multi-page HTML")
+    eq(html_stats.allocs, 1); eq(activeHtmlCount(), 1)
+    dp:paintTo(newBB(), 0, 0)
+
+    -- Page flip reuses existing ScrollHtmlWidget without reallocating.
+    truthy(tapHit(dp, "page", function(a) return a.d == 1 end))
+    eq(dp.scroll_widget.htmlbox_widget.page_number, 2)
+    eq(html_stats.allocs, 1, "page flip did not reallocate MuPDF doc")
+    dp:paintTo(newBB(), 0, 0)
+
+    -- Switching dictionary frees previous ScrollHtmlWidget cleanly before creating next.
+    truthy(tapHit(dp, "dict", function(a) return a.i == 2 end))
+    eq(html_stats.allocs, 2); eq(html_stats.frees, 1); eq(activeHtmlCount(), 1)
+    dp:paintTo(newBB(), 0, 0)
+
+    -- Switch back to Oxford and tap the bword://cosmos link -> in-place cascade push!
+    truthy(tapHit(dp, "dict", function(a) return a.i == 1 end))
+    dp:paintTo(newBB(), 0, 0)
+    local linked_freed = false
+    ui.dictionary.link_results = {
+        { dict = "Oxford", word = "cosmos", definition = "<p>The universe seen as a well-ordered whole.</p>", is_html = true,
+          images = { { bb = { free = function() linked_freed = true end } } } },
+    }
+    dp:onOrbitDictTap(nil, { pos = { x = dp.body_rect.x + 10, y = dp.body_rect.y + 10 } })
+    eq(#dp.history, 2, "cascade pushed frame 2 in place")
+    eq(dp.lookupword, "cosmos")
+    dp:paintTo(newBB(), 0, 0)
+
+    -- Hold-release word selection inside definition cascades to frame 3.
+    dp:onHoldReleaseText(dp.ges_events.HoldReleaseText.args, { word = "order" })
+    eq(#dp.history, 3, "hold lookup pushed frame 3")
+
+    -- Back pops one frame at a time; tapping breadcrumb chip 1 pops to root.
+    dp:onCloseKey()
+    eq(#dp.history, 2)
+    dp:paintTo(newBB(), 0, 0)
+    truthy(tapHit(dp, "crumb", function(a) return a.i == 1 end))
+    eq(#dp.history, 1)
+    truthy(linked_freed, "popped frame image bb freed")
+
+    dp:onClose()
+    eq(html_stats.allocs, html_stats.frees, "all ScrollHtmlWidgets freed")
+    eq(activeHtmlCount(), 0, "zero leaked HTML widgets")
+end)
+
+test("Dict: Wikipedia interception, image bb/hi_bb cleanup, Stock escape & dual disable symmetry", function()
+    reset()
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+    truthy(rawget(ui.dictionary, "showDict") ~= nil)
+    truthy(rawget(ui.wikipedia, "showDict") ~= nil)
+
+    local bb_freed, hi_freed = false, false
+    ui.wikipedia.next_results = {
+        { dict = "Wikipedia EN", word = "E-ink", is_wiki_fullpage = false, lang = "en",
+          definition = string.rep("Electronic paper article paragraph. ", 20),
+          images = { { bb = { free = function() bb_freed = true end }, hi_bb = { free = function() hi_freed = true end } } } },
+    }
+    ui.wikipedia:onLookupWikipedia("E-ink", false, nil, false, "en")
+    local dp = OrbitDict.current(ui)
+    truthy(dp and dp.is_wiki and not dp.is_compact, "Wikipedia opens as bottom sheet")
+    eq(count("dismiss_lookup_info", function(e) return e[1] == "wiki" end), 1)
+    dp:paintTo(newBB(), 0, 0)
+    -- Close frees Wikipedia images.
+    dp:onClose()
+    truthy(bb_freed and hi_freed, "Wikipedia im.bb and im.hi_bb freed")
+
+    -- Stock escape hatch delegates to original showDict.
+    ui.dictionary:onLookupWord("test", false)
+    dp = OrbitDict.current(ui)
+    dp:paintTo(newBB(), 0, 0)
+    truthy(tapHit(dp, "overflow"))
+    dp:paintTo(newBB(), 0, 0)
+    truthy(tapHit(dp, "stock"))
+    eq(count("stock_show_dict", function(e) return e[1] == "dict" end), 1)
+
+    -- Disable restores both instances cleanly.
+    plugin:setSetting("dict_sheet", false); plugin:onSettingChanged("dict_sheet")
+    eq(rawget(ui.dictionary, "showDict"), nil)
+    eq(rawget(ui.wikipedia, "showDict"), nil)
+    ui.wikipedia:onLookupWikipedia("plain", false)
+    eq(count("stock_show_dict", function(e) return e[1] == "wiki" end), 1)
+    eq(gsettings_writes, 0)
+end)
+
 -- ------------------------------------------------------------- lifecycle
 test("Lifecycle: close document tears everything down", function()
     reset()
     local ui = makeUI()
     local plugin = newPlugin(ui)
     plugin:setSetting("custom_footer", true)
+    plugin:onReaderReady()
     local ov = openOverlay(ui, plugin)
     plugin:onCloseDocument()
     truthy(not UIManager:isWidgetShown(ov))
     plugin:onCloseWidget()
     eq(rawget(ui.config, "onShowConfigMenu"), nil)
+    eq(rawget(ui.highlight, "onShowHighlightMenu"), nil)
+    eq(rawget(ui.dictionary, "showDict"), nil)
+    eq(rawget(ui.wikipedia, "showDict"), nil)
     truthy(not Footer.isEnabled(ui))
     eq(plugin.active, false)
 end)

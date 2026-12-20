@@ -14,6 +14,9 @@ All `file:line` references are relative to `_reference/`. These prefixes are use
 | `AL/` | `aleph.koplugin/` |
 | `KI/` | `kindleui.koplugin/` |
 | `HL/` | `hairline.koplugin/` |
+| `FD/` | `floating_dict.koplugin/` |
+| `TP/` | `textpopup.koplugin/` |
+| `RM/` | `readermenuredesign.koplugin/` |
 
 > [!NOTE]
 > Every reference repo publishes its Lua source on its default branch, so no release archive had to be fetched. KOReader's reader modules live at `frontend/apps/reader/modules`, not at the top-level `apps/reader/modules` path given in the brief. The sparse checkout was widened to cover them.
@@ -404,7 +407,9 @@ flowchart TD
 | `orbit_theme.lua` | BookOrbit-matched primitives with no reader state | `dp()`, `px(n)`, `hair()`, `line()`, `face(n, kind)`, `palette(style)`, `isColor()`, `colorFromHex(hex, gray)`, `card{...}`, `pill{...}`, `chip{...}`, `segmented{...}`, `stepper{...}`, `text(str, o)`, `dirtyUnder(ui, region)` |
 | `orbit_overlay.lua` (Phase 2) | Full-screen modal InputContainer that paints a top card and a bottom card. Handles tap routing, swipe passthrough and the scrubber with jump-back. | `OrbitOverlay:new{ ui, plugin, settings }`, `:refresh()`, `:close()` |
 | `orbit_configsheet.lua` (Phase 2) | Tabbed bottom sheet rendered from `ui.config.options` (Cre or Kopt), with ConfigDialog-exact dispatch and current-index logic, plus show/enabled evaluation | `ConfigSheet.open(ui, options, configurable) → widget|nil`, `ConfigSheet.close(ui)` |
-| `orbit_footer.lua` (Phase 2) | Instance-level `progress_bar.paintTo` shadow with chapter ticks and muted caption | `OrbitFooter.enable(ui)`, `.disable(ui)`, `.isEnabled(ui)` |
+| `orbit_footer.lua` | Instance-level `progress_bar.paintTo` shadow with chapter ticks and muted caption | `OrbitFooter.enable(ui)`, `.disable(ui)`, `.isEnabled(ui)` |
+| `orbit_highlight.lua` | Instance-level `ui.highlight` shadow (`onShowHighlightMenu`, `showHighlightDialog`, `showHighlightNoteOrDialog`) for floating selection/highlight card | `OrbitHighlight.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.close(ui)` |
+| `orbit_dict.lua` | Dual instance-level `showDict` shadow on `ui.dictionary` + `ui.wikipedia` with adaptive card/sheet and in-place cascade breadcrumbs | `OrbitDict.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.close(ui)` |
 | `icons/` | Optional SVG overrides. KOReader's built-in icons are used where they exist (`appbar.*`, `bookmark`, `appbar.search`, `appbar.navigation`). | — |
 
 ### Settings (own file `settings/orbitreader.lua` via LuaSettings; never in G_reader_settings)
@@ -416,6 +421,8 @@ flowchart TD
 | `card_style` | `"outline"` | `"outline"` or `"soft"` (`"ink"` reserved) |
 | `config_sheet` | true | Replace the stock bottom ConfigDialog |
 | `custom_footer` | false | Restyle the persistent footer |
+| `highlight_menu` | true | Replace text-selection & highlight popups (`orbit_highlight`) |
+| `dict_sheet` | true | Replace dictionary & Wikipedia popups (`orbit_dict`) |
 | `ui_scale` | 1.05 | BookOrbit interface size step (1 – 1.2) |
 
 ---
@@ -431,3 +438,177 @@ flowchart TD
 - **Scrubber:** pan only rebuilds the bottom card (`fast` refresh). The document jumps once, on `pan_release`, a tap, or a fast swipe across the track (using `end_pos`). The last painted track geometry is kept, because a burst of pan events can arrive before the next repaint (KO/ui/uimanager.lua:1577-1626).
 - **Icons:** stroke SVGs ship in `orbitreader.koplugin/icons/` and are referenced as `orbit.<name>`. They load through `IconWidget{ file = … }` (KO/ui/widget/iconwidget.lua:58-62). Config tabs keep KOReader's own `appbar.*` icons.
 - **Tests:** `tests/smoke.lua` runs under LuaJIT with stubbed KOReader modules (`python3 tests/run_smoke.py` uses a system `luajit` or lupa).
+
+---
+
+## 8. Dictionary & Highlight Subsystems
+
+Phase 3 turns KOReader's text-selection, existing-highlight, dictionary, and Wikipedia popups into cohesive BookOrbit-styled surfaces (`orbit_highlight.lua` and `orbit_dict.lua`) while preserving BookOrbit's two-way highlight/note sync and instance-level reversibility.
+
+### 8.1 BookOrbit Two-Way Annotation Sync Contract (`BO/`)
+
+#### Sync cadence (no live `AnnotationsModified` listener)
+- BookOrbit does **not** listen for `AnnotationsModified` or `AnnotationModified` while reading. It only *emits* `Event:new("AnnotationsModified", ...)` when applying remote server changes to an open book (`BO/bookorbit_annotations.lua:491, 537, 567, 581`; `BO/bookorbit_bookmarks.lua:187, 200`).
+- Two-way exchange runs on book open via `onReaderReady()` (`BO/main.lua:981-1010`), which schedules `getOpenAnnotationScheduler()` (`OPEN_ANNOTATION_SYNC_DELAY = 2`, `BO/main.lua:65, 560-592`; `BO/bookorbit_open_annotation_scheduler.lua:21-89`) → `requestAnnotationExchange` → `exchangeAnnotationsForOpenBook` (`BO/main.lua:732-751, 1096-1193`).
+- Local edits during a reading session are captured synchronously from `ui.annotation.annotations` by `BookOrbitBookSync.capture(self)` (`BO/bookorbit_book_sync.lua`) on:
+  - `_onCloseDocument` (`BO/main.lua:1285-1305`)
+  - `_onSuspend` (`BO/main.lua:1333-1344`)
+  - manual `onBookOrbitSyncBook` (`BO/main.lua:1262-1281` / `BookSheet` `"Sync now"` at `BO/bookorbit_book_sheet.lua:318-342`)
+  - full-library sweeps (`BO/bookorbit_sweep.lua`).
+- **Implication:** `orbit_highlight.lua` does not call any BookOrbit sync API; it only needs to mutate KOReader's annotation table through stock methods and events so BookOrbit sees every edit identically to stock KOReader.
+
+#### Single live `ReaderHighlight` hook — `BookOrbitNoteStamp.install(self.ui)`
+- Installed unconditionally in `BookOrbit:onReaderReady()` (`BO/main.lua:1009`; `BO/bookorbit_note_stamp.lua:17-30`).
+- Guards with `_bookorbit_note_stamp` and wraps `ui.highlight.writePdfAnnotation(self, action, item, content)` on the instance: when `action == "content" and type(item) == "table" and item.drawer`, it stamps `item.datetime_updated = os.date("%Y-%m-%d %H:%M:%S")` before delegating to the original (even on EPUBs, where stock `writePdfAnnotation` returns early).
+- **Why:** KOReader natively stamps `datetime_updated` only when a save flips an item between highlight (`note == nil`) and note (`note ~= nil`), not when rewriting an existing note's text (`BO/bookorbit_note_stamp.lua:4-10`; `KO/ui/widget/bookmarkbrowser.lua:2118-2138`). BookOrbit backs this up with DJB2 `annNoteHashes` (`BO/bookorbit_annotations.lua:90-128, 770-776`).
+
+#### Normalization, identity, `entryHash`, and sidecar marker
+- **Identity key:** `md5(datetime .. "|" .. pos0)` (`BO/bookorbit_annotations.lua:61-63`), where `datetime` matches `^%d%d%d%d%-%d%d%-%d%d %d%d:%d%d:%d%d$` (`BO/bookorbit_sidecar.lua:93-95`) and `pos0` is serialized via `BookOrbitSidecar.serializePos` (string XPointer or PDF `{"page":%d,"x":%.2f,"y":%.2f}` JSON, `BO/bookorbit_sidecar.lua:110-118`).
+- **Highlight vs bookmark vs note** (all stored in `ui.annotation.annotations`):
+  - Highlight (`normalizeAnnotations`, `BO/bookorbit_sidecar.lua:15-20, 145-173`): `ALLOWED_DRAWERS[a.drawer]` (`"lighten"`, `"underscore"`, `"strikeout"`, `"invert"`), `not a.bookorbit_pending_verification`, valid `datetime`, and serializable `pos0`.
+  - Dogear bookmark (`normalizeBookmarks`, `BO/bookorbit_sidecar.lua:188-218`; `BO/bookorbit_bookmarks.lua:90-92`): `a.drawer == nil` and string `a.page` (numeric PDF bookmarks are dropped).
+  - Note: **not** a separate entity — simply `a.note` (`<= 5000` bytes, `BO/bookorbit_sidecar.lua:158`) on a highlight item.
+- **Watermark & `entryHash` rule (critical):** `entryHash` (`BO/bookorbit_sidecar.lua:127-128`) hashes `datetime`, `datetimeUpdated`, `pos0`, `pos1`, and `note` — **not `color` or `drawer` directly**. Recoloring and drawer-style changes upload only because `ReaderAnnotation:onAnnotationsModified` (`KM/readerannotation.lua:529-533`) stamps `item.datetime_updated`, advancing `effective > annWatermark` (`BO/bookorbit_annotations.lua:772-778`) and invalidating `annSignature` (`BO/bookorbit_sidecar.lua:172`). Mutating `item.color` or `item.drawer` *without* firing `AnnotationsModified` silently breaks sync.
+- **Sidecar marker:** `BookOrbitSidecar.EXCHANGE_MARKER = "bookorbit_exchanged_at"` (`BO/bookorbit_sidecar.lua:33, 46-84`) marks `"known"` sidecars so empty `keys` with `keysComplete = true` authoritatively propagates deletions without wiping server highlights on a freshly downloaded book (`"new"`). `orbitreader` never writes or clears this key.
+
+#### Mandatory mutation contract for `orbit_highlight.lua`
+| Operation | Required stock call / event | Why it matters |
+|---|---|---|
+| Create highlight | Set `hl.selected_text.drawer` & `.color` (preserving them if extending to sentence), update `view.highlight.saved_drawer` / `saved_color`, call `hl:saveHighlight(true)` (`KM/readerhighlight.lua:2321-2364`), then `hl:clear()` + `Theme.dirtyUnder(ui)` | Appends sorted item, writes PDF annotation on `ui.paging`, updates footer, fires `AnnotationsModified` with `nb_highlights_added = 1, index_modified = index`. |
+| Recolor / change style | Mutate `item.color` or `item.drawer` (`lighten` / `underscore` / `strikeout` / `invert`), then call `hl:applyHighlightChanges(item)` (`KM/readerhighlight.lua:2456-2466`) | Rewrites PDF annotation on `ui.paging`, dirties screen, and fires `Event:new("AnnotationsModified", { item })` so `datetime_updated` is stamped and `view.highlight.page_boxes` invalidates. |
+| Add / edit / delete note | Call `hl:addNote()` (`KM/readerhighlight.lua:2438-2445`) or `hl:editNote(index)` (`L2447-2454` → `KO/ui/widget/bookmarkbrowser.lua:2061-2138`) | Calls `hl:writePdfAnnotation("content", anno, ...)` (triggers `BookOrbitNoteStamp`!) and fires `AnnotationsModified` / `onAnnotationsModified`. |
+| Delete highlight | Call `hl:deleteHighlight(index)` (`KM/readerhighlight.lua:2430-2436`) | Calls `writePdfAnnotation("delete", item)` + `ui.bookmark:removeItemByIndex(index)` (`KM/readerbookmark.lua:446-454`), emitting `AnnotationsModified` with `index_modified = -index`. |
+
+*(Note: `saveHighlightFormatted`, `editHighlight`, and `writeToCacheFile` do not exist in KOReader.)*
+
+#### Highlight color swatches (Color E Ink vs Grayscale)
+- BookOrbit annotation sync passes `a.color` through verbatim (`truncate(a.color, 30)`, `BO/bookorbit_sidecar.lua:156`) with no hardcoded color whitelist.
+- BookOrbit's own quote views drop `entry.color` and `entry.drawer`, rendering a solid `INK.black` vertical rule and `INK.ge` note box on both color and grayscale panels (`BO/bookorbit_detail_data.lua:576-580`; `BO/bookorbit_detail_view.lua:1028`; `BO/bookorbit_text_pages.lua:209-214`; `BO/bookorbit_highlight_sheet.lua:89-93`).
+- On the dashboard, the `"highlight"` tile uses `FAM.yellow` (`wash = "#fcefae"`, ×1.4 chroma boost on E Ink, HLS `+0.5` night rotation, `BO/bookorbit_board_colour.lua:41, 51, 122-134, 246-254, 394-415`) vs `INK.ge` / `INK.gd` on monochrome (`BO/bookorbit_board_widgets.lua:1886`).
+- KOReader's 9 highlight colors (`red`, `orange`, `yellow`, `green`, `olive`, `cyan`, `blue`, `purple`, `gray`) are defined in `KM/readerhighlight.lua:29-39` and `KB/blitbuffer.lua:2999-3008` and resolved via `hl:getHighlightColorCode(color, true)` (`KM/readerhighlight.lua:43-65`), honoring `highlight_custom_colors` and night-mode RGB inversion.
+
+---
+
+### 8.2 Selection & Existing-Highlight Lifecycle (`KM/`, `TP/`, `RM/`, `AL/`)
+
+#### Call chains & state fields
+- **New selection:** `onHoldRelease(_, ges)` (`KM/readerhighlight.lua:2129-2204`) handles single-word gating (`is_word_selection` → `lookupDictWord()` unless `long_final_hold` or `highlight_action_on_single_word`), `select_mode` continuation, and `default_highlight_action` (`"ask"` calls **`self:onShowHighlightMenu()`** with `index == nil` at `L2161, 2180`).
+- **Existing highlight tap:** `onTap(_, ges)` (`KM/readerhighlight.lua:1007-1039`) → `showChooseHighlightDialog(highlights_tapped)` (`L1285-1317`) → **`showHighlightNoteOrDialog(index)`** (`L1319-1395`):
+  - If `anno.note ~= nil`: stock opens a `TextViewer` whose `"Highlight menu"` button calls `showHighlightDialog(index)` (`L1385`).
+  - If `anno.note == nil`: calls **`showHighlightDialog(index)`** (`L1397-1521`).
+  - Inside `showHighlightDialog(index)`, tapping `"…"` deep-copies `item` into `self.selected_text` (`self.hold_pos` stays `nil`) and calls `self:onShowHighlightMenu(index)` (`L1452-1453`).
+- **`highlight_prompt`:** `showHighlightPrompt(caller_callback, prompt)` (`KM/readerhighlight.lua:2599-2663`) opens stock `ButtonSelector` when `default_highlight_action == "highlight"` or `G_reader_settings` `"highlight_prompt"` is set.
+- **`selected_text` fields:** `text`, `pos0`, `pos1`, `sboxes` (screen rects on CRE, page rects on PDF), `pboxes` (native PDF page rects; set on CRE only by `extendSelection`), plus optional `color`, `drawer`, `datetime`, `note`, `is_extended`, `ext` (`KM/readerhighlight.lua:1765-1783, 1966, 2283-2298, 2706-2739`).
+- **Screen-coordinate anchor conversion (`KM/readerhighlight.lua:1579-1590`; `KM/readerview.lua:317-326`; `TP/textpopup.koplugin/main.lua:567-608`):**
+  - `boxes = index and hl:getHighlightVisibleBoxes(index) or (selected and (selected.sboxes or selected.pboxes))`.
+  - **Rolling / CRE (`ui.rolling`):** `boxes` are already in screen coordinates. If `nil` for a saved highlight, query `ui.document:getScreenBoxesFromPositions(item.pos0, item.pos1, true)` (`AL/aleph_highlight.lua:1230-1233`).
+  - **Paging / PDF (`ui.paging`):** transform **every** box via `ui.view:pageToScreenTransform(page, box)` (returns `nil` if off-screen). For multi-page `item.ext`, transform per visible page in `view:getCurrentPageList()` (`AL/aleph_handles.lua:51-60`).
+  - Anchor placement (`TP/textpopup.koplugin/main.lua:599-607`; `FD/main.lua:1520-1544`): if `selection_bottom > sh / 2` (or card fits cleanly above `selection_top`), place card above; otherwise place below `selection_bottom`.
+
+#### Button registry (`_highlight_buttons`)
+- `ReaderHighlight:addToHighlightDialog(idx, fn_button)` (`KM/readerhighlight.lua:1523-1527`) stores factories iterated via `ffiUtil.orderedPairs(self._highlight_buttons)` (`L1535-1567`).
+- Each factory `fn_button(hl, index)` returns `{ text / text_func, callback, hold_callback, enabled / enabled_func, show_in_highlight_dialog_func, ... }` (`KM/readerhighlight.lua:108-274`; `KO/ui/widget/buttontable.lua:65-103`).
+- Stock keys: `"01_select"` (`Select`/`Extend`), `"02_highlight"`, `"03_copy"`, `"04_add_note"`, `"05_wikipedia"`, `"06_dictionary"`, `"07_translate"`, `"08_share_text"`, `"09_view_html"`, `"10_user_dict"`, `"11_follow_link"`, `"12_0_make_handmade_toc_item"` (`KM/readerhandmade.lua:382-415`), `"12_search"`.
+
+#### Translator handoff (`KO/ui/translator.lua`, `KM/readerhighlight.lua:2062-2127`)
+- `ReaderHighlight:translate(index)` extends to sentence segment on CRE (note: `extendXPointersToSentenceSegment` returns a fresh table without `.color`/`.drawer`, `KM/readerhighlight.lua:2066-2069`) and calls `onTranslateText(text, index)` (`L2091-2098`).
+- `Translator:showTranslation(text, detailed_view, source_lang, target_lang, ui_highlight, index)` (`KO/ui/translator.lua:637-657`) preserves `ui_highlight` and `index`. If the user taps "Add to note" in the translation viewer (`KO/ui/translator.lua:763-776`), it closes `ui_highlight.highlight_dialog`, nils it, and calls `ui_highlight:editNote(index, false, note_text)` (existing) or restores `selected_text = selected_text or selected_text_backup` and calls `ui_highlight:addNote(note_text)` (new).
+
+#### Selection cleanup & `selected_text` invariants
+- There is **no** `onCloseHighlightDialog`: stock uses `ReaderHighlight:onClose(keep_highlight)` (`KM/readerhighlight.lua:3088-3097`), which closes `self.highlight_dialog` and calls `self:clear()` only when `not keep_highlight`.
+- Assign **`hl.highlight_dialog = popup`** whenever showing our popup so `onClose`, `onHighlightSearch`, `Translator`, `DictQuickLookup`, `reloadDocument`, and `switchDocument` close it cleanly.
+- **Never call `hl:clear()` inside `onCloseWidget()`**: Dictionary (`"06_dictionary"` calls `this:onClose(true)`), Copy (`"03_copy"`), Translate (`"07_translate"`), Wikipedia (`"05_wikipedia"`), and Search (`"12_search"`) all expect `selected_text` (and `hold_pos` for Dictionary's Highlight button and delayed clear) to survive closing the popup. Call `if hl.hold_pos then hl:clear() end` only on outside-tap / `Back` cancel.
+- **`hl:clear()` guard (`KM/readerhighlight.lua:976-981`):** does nothing when `hl.hold_pos == nil`. For existing highlights (`index ~= nil`), deep-copy `item` into `hl.selected_text` while evaluating/running `_highlight_buttons`, and explicitly nil `hl.selected_text = nil` when backing out if `hl.hold_pos == nil` (lesson from `AL/aleph_highlight.lua:654-672, 1205`).
+- **`extendXPointersToSentenceSegment` pitfall (`AL/aleph_highlight.lua:404-437`):** always save/restore `{ color, drawer, note, datetime, is_extended }` across sentence extension before calling `saveHighlight(false)` (or verify `item.color` / `item.drawer` after `saveHighlight(true)`).
+- **CRe rerender race (`AL/aleph_highlight.lua:1089-1096`):** avoid holding open selections while `ui.rolling and ui.rolling.rendering_state ~= nil`.
+
+#### Instance-level hook choice vs donor repos
+- **Donor comparison:**
+  - `TP/textpopup.koplugin/main.lua:253-293` uses clean **instance-level** shadowing of `ui.highlight.onShowHighlightMenu` with an owner guard (`_textpopup_owner`), `pcall` fallback to stock, and restore on `onCloseDocument`/`onCloseWidget`. It does *not* intercept `showHighlightDialog` or `showHighlightNoteOrDialog`.
+  - `RM/readermenuredesign.koplugin/main.lua:15, 206-227` monkeypatches `ReaderHighlight.onShowHighlightMenu` and `DictQuickLookup.buildButtonLayout` **globally at class level** (irreversible, hard-coded icon names). We do **not** follow this pattern.
+  - `AL/aleph_highlight.lua:1285-1434` patches `ReaderHighlight` globally and missed `showHighlightNoteOrDialog`, forcing it to sniff `TextViewer:init` button labels (`AL/aleph_bookmark.lua:113-132`).
+- **`orbit_highlight.lua` decision:** shadow **three** methods purely on the **`ui.highlight` instance** (preserving `rawget` originals; setting back to `nil` restores stock completely):
+  1. `ui.highlight.onShowHighlightMenu` (all 3 call sites in `KM/readerhighlight.lua:1453, 2161, 2180`)
+  2. `ui.highlight.showHighlightDialog` (both call sites at `KM/readerhighlight.lua:1385, 1393`)
+  3. `ui.highlight.showHighlightNoteOrDialog` (`KM/readerhighlight.lua:1287, 1319` — so tapping a highlight that already has a note opens our card directly with the note preview inline instead of a stock `TextViewer`).
+
+---
+
+### 8.3 Dictionary & Wikipedia Lookup Lifecycle (`KM/`, `KO/`, `FD/`, `RM/`, `AL/`)
+
+#### Full lookup chain
+- **Dictionary:** `ReaderHighlight:lookupDictWord()` (`KM/readerhighlight.lua:2016`), highlight `"Dictionary"` (`L2426`), or `Event:new("LookupWord", word, is_sane, boxes, highlight, link, dict_close_callback)` → `ReaderDictionary:onLookupWord(...)` (`KM/readerdictionary.lua:842-864`, saving `self.highlight = highlight` at `L852`) → `cleanSelection` (`L1090-1138`) → `stardictLookup` (`L1431-1512`) → `startSdcv` + `languagesupport:extraDictionaryFormCandidates` (`L1349-1429`) → `rawSdcv` (`L1237-1347`) → `tidyMarkup` (`L1039-1088`) → **`self:showDict(word, results, boxes, link, dict_close_callback)`** (`L1511, 1514-1565`).
+  - Note: HTML internal links (`bword://word` or bare word) go through `onHtmlDictionaryLinkTapped(dictionary, link)` (`KM/readerdictionary.lua:866-905`), which sets `self.highlight = nil` and calls `stardictLookup` directly (bypassing `onLookupWord`).
+  - Note: When `results[1].no_result` and (`not fuzzy_search` or presets exist), `showNoResultsDialog` (`KM/readerdictionary.lua:1505-1508, 1567-1645`) opens an `InputDialog` and skips `showDict`.
+- **Wikipedia:** `ReaderWikipedia` extends `ReaderDictionary` with `is_wiki = true` (`KM/readerwikipedia.lua:25-29`). `ReaderUI` creates **two separate module instances**, `ui.dictionary` and `ui.wikipedia` (`KO/apps/reader/readerui.lua:219-231`). `ReaderWikipedia:onLookupWikipedia` → `lookupWikipedia` (`KM/readerwikipedia.lua:395-536`) calls **`self:showDict(...)`** (`L535`) on `ui.wikipedia`.
+- **Single construction site:** **`ReaderDictionary:showDict` at `KM/readerdictionary.lua:1517`** is the **only** `DictQuickLookup:new` call in all of KOReader.
+
+#### Dual-instance hook choice (`ui.dictionary.showDict` + `ui.wikipedia.showDict`)
+- Compare donors: `FD/main.lua:7252-7358` shadows only `ui.dictionary.showDict` (misses `ui.wikipedia`) and intercepts `addToDictButtons` globally. `RM/main.lua:206-227` patches `DictQuickLookup.buildButtonLayout` globally. `AL/aleph_dictionary.lua:349-363` patches `DictQuickLookup.init` globally.
+- **`orbit_dict.lua` decision:** shadow `showDict` at the **instance level on both `ui.dictionary` AND `ui.wikipedia`** (restorable to `rawget` original / `nil`). Inside the wrapper, reuse KOReader's entire `sdcv` / fuzzy / deinflection / Wikipedia network engine and satisfy `showDict`'s housekeeping contract (`KM/readerdictionary.lua:1514-1565`):
+  1. Distinguish mode via `mod_self.is_wiki` (`true` on `ui.wikipedia`).
+  2. Set `mod_self.dict_window = popup` before `UIManager:show(popup)`.
+  3. If `mod_self.lookup_progress_msg` is visible and covered by `popup_dimen`, set `no_refresh_on_close = true` (`L1540-1551`), and **always** call `mod_self:dismissLookupInfo()` (`KM/readerdictionary.lua:1150-1155, 1554`; also done in `FD/main.lua:7353-7355`), even on empty/error results.
+  4. Inhibit stray post-lookup input when `not results.lookup_cancelled` and elapsed time exceeds `mod_self.quick_dismiss_before_delay` (`L1557-1563`).
+  5. Track cascade popups (and optionally mirror `DictQuickLookup.window_list` at `KO/ui/widget/dictquicklookup.lua:176, 688, 1437-1443` with `:onClose(no_clear)`, `.is_wiki`, `.lang` for wiki language inheritance and FILO close-all via `onHoldClose`, `L1698-1705`).
+
+#### `results[i]` schema & 0-result tables
+- `results` is **never** `{}` when passed to `showDict`; 0-result, no-dict, disabled-dict, and Wikipedia error cases all pass a **1-entry synthetic table** (`KM/readerdictionary.lua:1386-1394, 1414-1424, 1471-1482`; `KM/readerwikipedia.lua:513-534`).
+- Outer property: `results.lookup_cancelled` (`KM/readerdictionary.lua:1425-1428`).
+- Per-entry fields: `dict`, `word` (matched headword; original query is `showDict`'s `word` arg — there is no `ifl_word`), `definition`, `is_html` (`sametypesequence=h`, always `nil` for Wikipedia), `css`, `dictionary_resource_directory`, `ifo_lang = { lang_in, lang_out }` (nested table, `KM/readerdictionary.lua:157, 165, 1043-1044`), `no_result`, `lookup_cancelled`, `is_wiki_fullpage`, `lang`, `rtl_lang`, `images`, `lang_links`.
+
+#### Extensibility (`_dict_buttons`) & cleanup
+- `DictQuickLookup.tweak_buttons_func` does **not** exist in current KOReader. Modern plugins register via `ReaderDictionary:addToDictButtons(spec)` (`KM/readerdictionary.lua:194-200`), stored on **`ui.dictionary._dict_buttons`** (`KO/ui/widget/dictquicklookup.lua:979-1050`).
+- `spec` fields: `id`, `menu_text`, `text`, `text_func` (note `Button` calls 0-arg `text_func()` at `KO/ui/widget/button.lua:91`; support calling `spec.text_func(popup)`), `show_func(popup)`, `enabled`, `enable_func(popup)`, `callback(popup)`, `hold_callback(popup)`, `conditional`, `row_group`.
+- **VocabBuilder compatibility shim (`AL/aleph_dictionary.lua:125-143`; `KO/ui/widget/dictquicklookup.lua:840-842`):** `vocabbuilder` (`id = "vocabulary"`) mutates its button via `popup.button_table:getButtonById(id)` (`:setText`, `:disable`, `:enableDisable`, `:refresh`). Provide a lightweight `button_table:getButtonById(id)` shim on `orbit_dict` (or re-query `text_func` / `enable_func` and repaint after `spec.callback(popup)`).
+- **Popup close & highlight cleanup (`KO/ui/widget/dictquicklookup.lua:1651-1682`):**
+  - If `save_highlight`: call `self.highlight:saveHighlight()` then `self.highlight:clear()`.
+  - Else if `self.highlight and not no_clear`: grab `clear_id = self.highlight:getClearId()` synchronously (`KM/readerhighlight.lua:946-949`, prevents trailing `hold_release` glitches) and schedule `self.highlight:clear(clear_id)` after `DELAY_CLEAR_HIGHLIGHT_S`.
+  - Always invoke `self.dict_close_callback()` (clears parent definition selection or restores temporary dict presets).
+- **Cascade lookups inside definitions:**
+  - Single taps on `<a href>` fire `html_link_tapped_callback(link)` (`KO/ui/widget/htmlboxwidget.lua:487-512`) → `mod_self:onHtmlDictionaryLinkTapped(dict, link)`.
+  - Selecting a word inside a definition relies on the **outer `InputContainer`** declaring `HoldStartText` (`ges = "hold"`), `HoldPanText` (`ges = "hold_pan"`), and `HoldReleaseText` (`ges = "hold_release"`, `args = function(text, hold_duration, ...)`) — neither `HtmlBoxWidget` nor `TextBoxWidget` registers hold gestures itself (`KO/ui/widget/textboxwidget.lua:2319-2457`; `KO/ui/widget/htmlboxwidget.lua:433-503`; `FD/main.lua:2261, 3205`).
+  - Pass `new_dict_close_callback = function() self:clearDictionaryHighlight() end` on child `LookupWord` events (`KO/ui/widget/dictquicklookup.lua:2532-2538`).
+
+#### HTML & Text Widget Layout/Lifecycle Gotchas (enforce in `tests/smoke.lua` before Phase 3B!)
+1. **Mandatory non-nil `dialog`:** `ScrollHtmlWidget:scrollToRatio` / `scrollText` (`KO/ui/widget/scrollhtmlwidget.lua:149, 190`) and `ScrollTextWidget:updateScrollBar` (`KO/ui/widget/scrolltextwidget.lua:177`) access **`self.dialog.movable.alpha` with no nil guard**. Passing `dialog = nil` crashes on the very first page flip.
+2. **Mandatory content & sizing parameters:** `ScrollTextWidget` requires non-nil `text`, `face` (`KO/ui/widget/textboxwidget.lua:151` crashes on `self.face.size`), `width`, `height`, and `dialog`. `ScrollHtmlWidget` requires non-nil `html_body` (`KO/ui/widget/htmlboxwidget.lua:233`), `width`, `height`, `dialog`, and pixel-scaled `default_font_size = Screen:scaleBySize(pt)`.
+3. **`ScrollTextWidget` drops `bgcolor`:** `ScrollTextWidget:init` (`KO/ui/widget/scrolltextwidget.lua:52-75`) forwards `fgcolor` to `TextBoxWidget`, **not** `bgcolor` (defaults to white). On `Soft` (`INK.ge`) cards, set `text_widget.bgcolor = p.card_bg` (and HTML `body { background-color: ... }`).
+4. **Explicit `free()` & image cleanup (no MuPDF leaks):**
+   - `HtmlBoxWidget:setContent(...)` does **not** close the prior MuPDF `self.document` or free `self.bb` (`KO/ui/widget/htmlboxwidget.lua:247, 340-346`). Always call `scroll_widget:free()` before replacing it on dictionary switch (`KO/ui/widget/dictquicklookup.lua:1302-1304`) — while *never* freeing the outer popup container if reusable buttons hold multiline `TextBoxWidget`s (`L1299-1301`).
+   - Call `unscheduleClearHighlightAndRedraw()` before/on close (`KO/ui/widget/htmlboxwidget.lua:588-593`; `free()` does not cancel it).
+   - Free Wikipedia `im.bb` and `im.hi_bb` across `self.results` in `onCloseWidget()` (`KO/ui/widget/dictquicklookup.lua:1423-1434`); `TextBoxWidget:free()` does not free them.
+5. **Pagination asymmetry & tap-scroll hijack:** `HtmlBoxWidget` exposes 1-indexed `page_number` and `page_count` (not `page_num`), while `TextBoxWidget` exposes `virtual_line_num`, `getAllLineCount()`, and `getVisLineCount()` (`scroll_by_pan = false` by default). Call `scroll_widget:setTapScrollEnabled(false)` if managing tap regions directly, since `onTapScrollText` splits on `Screen:getWidth() / 2` (`KO/ui/widget/scrollhtmlwidget.lua:214-220`; `KO/ui/widget/scrolltextwidget.lua:310-318`).
+6. **MuPDF CSS units & IPA font fallback:** Always include `@page { margin: 0; font-family: 'Noto Sans'; }` (default Nimbus lacks IPA glyphs), use `em` / `%` only (never `px` or `rem`, which MuPDF does not DPI-scale), and append `result.css` (`KO/ui/widget/dictquicklookup.lua:1175-1226`; cf. `FD/main.lua:1860-1923`).
+7. **Group caching (`VerticalGroup` / `HorizontalGroup`):** Never mutate children after `:getSize()`; rebuild immutable trees on dict switch, expand/collapse, or page flip, and dirty `Theme.rootWindow(ui)` when card geometry changes.
+
+---
+
+### 8.4 Proposed Phase 3B Module Design
+
+| Module | Interface | Hooked Instance Methods |
+|---|---|---|
+| `orbit_highlight.lua` | `OrbitHighlight.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)` | `ui.highlight.{ onShowHighlightMenu, showHighlightDialog, showHighlightNoteOrDialog }` |
+| `orbit_dict.lua` | `OrbitDict.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)` | `ui.dictionary.showDict`, `ui.wikipedia.showDict` |
+
+- **`orbit_highlight.lua` (floating card anchored clear of selection bounding box):**
+  - Above selection when `selection_bottom > sh / 2` (or fits cleanly above `selection_top`), else below.
+  - **Row 1:** 1-tap circular color swatches (KOReader colors resolved via `getHighlightColorCode(name, true)` on color E Ink; monochrome style/shade pills on B&W) + drawer style chip (`Fill` / `Underline` / `Strike` → `lighten` / `underscore` / `strikeout`). New selection: 1-tap creates highlight in that color; existing highlight: 1-tap calls `applyHighlightChanges(item)`.
+  - **Row 2:** Primary pills (`Define`, `Note`, `Copy`, `Search`, conditional `Delete` on existing highlights, and `⋯` overflow sheet for `Wikipedia`, `Translate`, `Share`, `Extend`/boundary nudge, and any third-party `_highlight_buttons` entries).
+  - Existing highlight with `anno.note ~= nil`: shows compact note preview line above Row 1 (tapping opens `editNote(index)`).
+- **`orbit_dict.lua` (adaptive card / `16 dp` bottom sheet):**
+  - Compact floating card anchored clear of `word_boxes` for short plain-text/single-page definitions (with `Expand` pill); automatically opens as (or expands into) a `16 dp` rounded bottom sheet (or centered `max 540 dp` card on `LW >= 700`) for multi-paragraph, HTML, or Wikipedia entries.
+  - **Header:** bold headword (`results[i].word`), muted IPA/phonetics (parsed when present), dictionary switcher pill chips with result counts (rebuilding the body after `scroll_widget:free()`), cascade breadcrumb trail (`word 1 › word 2` — cf. `FD/main.lua:2533-2610`), and `✕` close (hold closes whole cascade via `onHoldClose`).
+  - **Body:** `ScrollHtmlWidget` (`is_html`) or `ScrollTextWidget` styled with BookOrbit typography/margins and `bg` matching card style, plus discrete `‹ 1/N ›` page-flip buttons (no kinetic scroll).
+  - **Footer pills:** `Highlight`, `Note` (delegating to `ui.highlight:addNote()` when root `highlight` is present), `Vocab` (when `ui.dictionary._dict_buttons.vocabulary` exists), `Wikipedia`, and `⋯` overflow (remaining `_dict_buttons` entries + `Stock…` escape hatch calling the saved original `showDict`).
+- **`main.lua` Gear menu settings (independent, reversible, stored in `orbitreader.lua`):**
+  - `highlight_menu = true` (`BookOrbit-style selection & highlight menu`)
+  - `dict_sheet = true` (`BookOrbit-style dictionary & Wikipedia popup`)
+  - Both enabled in `onReaderReady` and cleanly unwound in `onCloseWidget` or when toggled off.
+
+#### Phase 3B implementation notes
+- **Icons:** added 6 stroke SVGs (`note`, `copy`, `trash`, `globe`, `expand`, `vocab`) in `orbitreader.koplugin/icons/` using explicit `stroke="#000000"` and `fill="none"`.
+- **Sentence extension preservation (`orbit_highlight.lua`):** `saveNewHighlight` runs `extendXPointersToSentenceSegment` on `ui.rolling` before setting `sel.color` / `sel.drawer`, calls `hl:saveHighlight(false)`, and re-asserts `ann[idx].color` / `.drawer` so older KOReader builds cannot snap chosen colors back to yellow.
+- **In-place scroll reuse (`orbit_dict.lua`):** page flips call `scroll_widget:scrollText(d)` and `build(true)` (detaching `self.card` without freeing `scroll_widget`), avoiding MuPDF document churn. Only dict switches, breadcrumb pushes/pops, expand, and close call `freeScrollWidget()` (`unscheduleClearHighlightAndRedraw()` → `free()`).
+- **CSS safety:** `OrbitDict.baseCss` uses `@page { margin: 0; font-family: 'Noto Sans'; }` and strictly `em` / `%` units; per-dictionary `entry.css` is appended after a `/* dict-css */` marker so tests validate our base CSS strictly while preserving dictionary styles verbatim.
+- **Button shim:** `DictPopup.button_table:getButtonById(id)` returns handles backed by `_btn_overrides[id]`, so `vocabbuilder` updates (`setText`, `disable`, `enable`, `enableDisable`, `refresh`) persist on the rendered `Vocab` pill across page flips and refresh cleanly.

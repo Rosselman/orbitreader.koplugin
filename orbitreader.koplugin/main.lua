@@ -9,6 +9,8 @@ orbitreader: a reader-only BookOrbit-style chrome for KOReader.
   * bottom settings sheet (orbit_configsheet) through an instance-level
     shadow of ReaderConfig:onShowConfigMenu
   * optional footer restyle (orbit_footer), instance-level and reversible
+  * selection & highlight card (orbit_highlight) on ui.highlight
+  * dictionary & Wikipedia sheet (orbit_dict) on ui.dictionary + ui.wikipedia
 
 See ARCHITECTURE.md for the audited contracts behind each choice.
 ]]
@@ -56,6 +58,8 @@ local DEFAULTS = {
     card_style = "outline",   -- outline | soft
     config_sheet = true,      -- replace the stock bottom ConfigDialog
     custom_footer = false,    -- restyle the persistent reading footer
+    highlight_menu = true,    -- replace text-selection & highlight popups
+    dict_sheet = true,        -- replace dictionary & Wikipedia popups
     ui_scale = 1.05,          -- BookOrbit interface size step
 }
 
@@ -252,6 +256,8 @@ function OrbitReader:onReaderReady()
     -- (readermenu.lua:174), so the ordering fix-up has every id available.
     self:applyTapZone()
     self:applyFooterHook()
+    self:applyHighlightHook()
+    self:applyDictHook()
 end
 
 function OrbitReader:onSetDimensions()
@@ -259,6 +265,10 @@ function OrbitReader:onSetDimensions()
     self:closeOverlay()
     local Sheet = loadModule("orbit_configsheet")
     if Sheet then pcall(Sheet.close, self.ui) end
+    local Hl = loadModule("orbit_highlight")
+    if Hl and Hl.close then pcall(Hl.close, self.ui) end
+    local Dict = loadModule("orbit_dict")
+    if Dict and Dict.close then pcall(Dict.close, self.ui) end
     UIManager:nextTick(function()
         if self.active then self:applyTapZone() end
     end)
@@ -281,6 +291,10 @@ function OrbitReader:onCloseDocument()
     self:clearOrigin()
     local Sheet = loadModule("orbit_configsheet")
     if Sheet and Sheet.close then pcall(Sheet.close, self.ui) end
+    local Hl = loadModule("orbit_highlight")
+    if Hl and Hl.close then pcall(Hl.close, self.ui) end
+    local Dict = loadModule("orbit_dict")
+    if Dict and Dict.close then pcall(Dict.close, self.ui) end
 end
 
 function OrbitReader:onCloseWidget()
@@ -289,6 +303,10 @@ function OrbitReader:onCloseWidget()
     self:removeConfigSheetHook()
     local Footer = loadModule("orbit_footer")
     if Footer and Footer.disable then pcall(Footer.disable, self.ui) end
+    local Hl = loadModule("orbit_highlight")
+    if Hl and Hl.disable then pcall(Hl.disable, self.ui) end
+    local Dict = loadModule("orbit_dict")
+    if Dict and Dict.disable then pcall(Dict.disable, self.ui) end
     self.active = false
 end
 
@@ -605,6 +623,29 @@ function OrbitReader:applyFooterHook()
     end
 end
 
+-- -------------------------------------------------- highlight & dict hooks
+function OrbitReader:applyHighlightHook()
+    local Hl = loadModule("orbit_highlight")
+    if not (Hl and self.ui and self.ui.highlight) then return end
+    if self.active and self:getSetting("highlight_menu") then
+        local ok, err = pcall(Hl.enable, self.ui, self)
+        if not ok then logger.warn("orbitreader: highlight enable failed:", err) end
+    else
+        pcall(Hl.disable, self.ui)
+    end
+end
+
+function OrbitReader:applyDictHook()
+    local Dict = loadModule("orbit_dict")
+    if not (Dict and self.ui and (self.ui.dictionary or self.ui.wikipedia)) then return end
+    if self.active and self:getSetting("dict_sheet") then
+        local ok, err = pcall(Dict.enable, self.ui, self)
+        if not ok then logger.warn("orbitreader: dict enable failed:", err) end
+    else
+        pcall(Dict.disable, self.ui)
+    end
+end
+
 -- --------------------------------------------------------------- Gear menu
 function OrbitReader:addToMainMenu(menu_items)
     local plugin = self
@@ -683,6 +724,12 @@ function OrbitReader:addToMainMenu(menu_items)
             toggle("custom_footer", _("BookOrbit-style reading footer"),
                 _("Restyles KOReader's status bar progress into a BookOrbit track with chapter ticks. The footer keeps its height, so the page layout does not change."),
                 function() return loadModule("orbit_footer") ~= nil end),
+            toggle("highlight_menu", _("Selection & highlight card"),
+                _("Replaces KOReader's text-selection and highlight popups with a BookOrbit-style floating card with 1-tap colors, styles, and actions. Turn off to restore stock popups."),
+                function() return plugin.ui.highlight ~= nil and loadModule("orbit_highlight") ~= nil end),
+            toggle("dict_sheet", _("Dictionary & Wikipedia sheet"),
+                _("Replaces KOReader's dictionary and Wikipedia popups with an adaptive BookOrbit card and bottom sheet with breadcrumb navigation. Turn off to restore stock popups."),
+                function() return (plugin.ui.dictionary ~= nil or plugin.ui.wikipedia ~= nil) and loadModule("orbit_dict") ~= nil end),
         },
     }
 end
@@ -697,11 +744,19 @@ function OrbitReader:onSettingChanged(key)
         self:closeOverlay()
         local Sheet = loadModule("orbit_configsheet")
         if Sheet then pcall(Sheet.close, self.ui) end
+        local Hl = loadModule("orbit_highlight")
+        if Hl and Hl.close then pcall(Hl.close, self.ui) end
+        local Dict = loadModule("orbit_dict")
+        if Dict and Dict.close then pcall(Dict.close, self.ui) end
         if self:getSetting("custom_footer") then self:applyFooterHook() end
     elseif key == "config_sheet" then
         self:applyConfigSheetHook()
     elseif key == "custom_footer" then
         self:applyFooterHook()
+    elseif key == "highlight_menu" then
+        self:applyHighlightHook()
+    elseif key == "dict_sheet" then
+        self:applyDictHook()
     end
 end
 
