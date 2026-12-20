@@ -410,7 +410,13 @@ flowchart TD
 | `orbit_footer.lua` | Instance-level `progress_bar.paintTo` shadow with chapter ticks and muted caption | `OrbitFooter.enable(ui)`, `.disable(ui)`, `.isEnabled(ui)` |
 | `orbit_highlight.lua` | Instance-level `ui.highlight` shadow (`onShowHighlightMenu`, `showHighlightDialog`, `showHighlightNoteOrDialog`) for floating selection/highlight card | `OrbitHighlight.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.close(ui)` |
 | `orbit_dict.lua` | Dual instance-level `showDict` shadow on `ui.dictionary` + `ui.wikipedia` with adaptive card/sheet and in-place cascade breadcrumbs | `OrbitDict.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.close(ui)` |
-| `icons/` | Optional SVG overrides. KOReader's built-in icons are used where they exist (`appbar.*`, `bookmark`, `appbar.search`, `appbar.navigation`). | — |
+| `orbit_list_ui.lua` | Shared live-underlay paginated bottom-sheet shell (`packUniform` $O(1)$ and `packPages` greedy packer) | `OrbitList.Sheet`, `.packUniform`, `.packPages`, `.buildHeader`, `.buildPager`, `.buildEmpty` |
+| `orbit_toc.lua` | Instance-level `ui.toc.onShowToc` shadow with collapsible branches, handmade ToC support, and `Stock…` re-entry bypass | `OrbitToc.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.close(ui)` |
+| `orbit_bookmarks.lua` | Instance-level `ui.bookmark.onShowBookmark` shadow with exact dogear classification, pointer-identity mutations, and BookOrbit sync safety | `OrbitBookmarks.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.close(ui)`, `.classify(item)` |
+| `orbit_search.lua` | Instance-level `ui.search` shadows (`onShowFindAllResults`, `gotoResultsItem`, `onShowSearchDialog`, `searchText`) with $O(1)$ PTF snippets and bottom match steppers | `OrbitSearch.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.close(ui)` |
+| `orbit_frontlight.lua` | Instance-level `ui.devicelistener.onShowFlDialog` shadow with `AndroidPowerD`-safe brightness/warmth steppers, presets, and `Stock…` escape | `OrbitFrontlight.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.open(ui, plugin)`, `.close(ui)` |
+| `orbit_sysmenu.lua` | 3-tab BookOrbit client & system menu (`Book · Device · System`) acting as a `touchmenu_instance`-compatible shim | `OrbitSysMenu.open(ui, plugin, tab_or_state)`, `.close(ui)`, `.current(ui)` |
+| `icons/` | Stroke SVGs (`stroke="#000000"`, `fill="none"`) referenced as `orbit.<name>`. Config tabs keep KOReader's `appbar.*` icons. | — |
 
 ### Settings (own file `settings/orbitreader.lua` via LuaSettings; never in G_reader_settings)
 
@@ -423,6 +429,14 @@ flowchart TD
 | `custom_footer` | false | Restyle the persistent footer |
 | `highlight_menu` | true | Replace text-selection & highlight popups (`orbit_highlight`) |
 | `dict_sheet` | true | Replace dictionary & Wikipedia popups (`orbit_dict`) |
+| `toc_sheet` | true | Replace Table of Contents (`orbit_toc`) |
+| `bookmarks_sheet` | true | Replace Bookmarks & annotations browser (`orbit_bookmarks`) |
+| `search_sheet` | true | Replace full-text search results & match steppers (`orbit_search`) |
+| `bookmarks_filter` | `"all"` | Persisted browser filter (`all` \| `highlight` \| `note` \| `bookmark`) |
+| `bookmarks_sort` | `"book"` | Persisted browser sort (`book` \| `recent`) |
+| `frontlight_card` | true | Replace frontlight dialog via `ui.devicelistener` (`orbit_frontlight`) |
+| `sys_menu` | true | Replace `ReaderMenu` / `TouchMenu` (`orbit_sysmenu`) |
+| `client_mode` | true | Route `Home` and end-of-book `File browser` to BookOrbit when available |
 | `ui_scale` | 1.05 | BookOrbit interface size step (1 – 1.2) |
 
 ---
@@ -795,3 +809,155 @@ Additional prefix used below: `OR/` = `orbitreader.koplugin/`.
 - **Stock ToC re-entry guard (`orbit_toc.lua`):** wraps `toc_menu.close_callback` on `"Stock…"` handoff to schedule `stock_session = false` after `0.1s` (cancelled if `showTocDialog`/`searchToc` immediately re-enters `onShowToc`), keeping stock rebuilds inside stock until the user genuinely closes ToC.
 - **Dogear rename & IME teardown (`orbit_bookmarks.lua`):** `InputDialog` Save and Cancel both call `dlg:onClose()` before `UIManager:close(dlg)`. Dogear renames truncate UTF-8 safely to `<= 500` bytes into `item.note` only; highlight note edits invoke `writePdfAnnotation("content", ...)` and emit accurate `nb_highlights_added`/`nb_notes_added` deltas on type flip; plain dogear deletes emit `AnnotationsModified` and dirty `ui.view.dogear:getRefreshRegion()`.
 - **Raw search snippets (`orbit_search.lua`):** builds 2-line context snippets directly from raw `findall_results[i]` fields using `TextBoxWidget.PTF_HEADER` / `PTF_BOLD_START` / `PTF_BOLD_END` (zero HTML tags, zero `ScrollHtmlWidget`), and keeps `Aa` live in place even when flipping case yields 0 hits.
+
+---
+
+## 10. Native Menu Replacement & Dedicated BookOrbit Client Shell
+
+`_reference/koreader` sparse checkout was widened with `frontend/ui/elements` and `frontend/device/android` so `reader_menu_order.lua`, `common_exit_menu_table.lua`, `common_settings_menu_table.lua`, `android/device.lua`, and `android/powerd.lua` are all verified directly against upstream source.
+
+---
+
+### 10.1 `ReaderMenu` Lifecycle, Entry Paths & `show_bottom_menu` Interaction (`KM/`, `KO/`, `OR/`)
+
+#### All entry paths into stock `ReaderMenu`
+- **Top-edge touch zones (`KM/readermenu.lua:90-174`, registered on `onReaderReady` and re-run on `onSetDimensions` `:451`):**
+  - `readermenu_tap` / `readermenu_ext_tap` → `onTapShowMenu(ges)` (`:483-491`, gated on `activation_menu ~= "swipe"`).
+  - `readermenu_swipe` / `readermenu_ext_swipe` / `readermenu_pan` / `readermenu_ext_pan` → `onSwipeShowMenu(ges)` (`:472-481`, gated on `activation_menu ~= "tap" and ges.direction == "south"`, fires `HandledAsSwipe` `:478`).
+  - Both compute `tab_index` via `_getTabIndexFromLocation(ges)` (`:454-470`).
+- **Hardware `Menu` key (`KM/readermenu.lua:37-52`):** Touch devices bind `PressMenu` → `onPressMenu()` (`:493-499`, fires `ShowConfigMenu` if `show_bottom_menu` is `nilOrTrue`); non-touch devices bind `KeyPressShowMenu` → `onKeyPressShowMenu()` (`:501-503`, calls `onShowMenu()` directly).
+- **`ShowMenu` event (`KO/dispatcher.lua:82`):** → `onShowMenu(tab_index, do_not_show)` (`KM/readermenu.lua:396-431`, does NOT fire `ShowConfigMenu`).
+- **`MenuSearch` event (`KO/dispatcher.lua:83`):** → `onMenuSearch()` (`KM/readermenu.lua:572-575`), which calls `onShowMenu(nil, true)` (**`do_not_show = true`**) and expects `self.menu_container[1]:onShowMenuSearch()`.
+- **Internal rebuilds:** `onSetDimensions` (`:442-452`) and `onRebuildMenu` (`:517-562`, calls `teardownMenu()` then `onShowMenu(nil, true)`).
+- **`OrbitOverlay` (`OR/orbit_overlay.lua:271, 519-524, 554-561`):** `Menu` pill calls `onTapShowMenu()` (fallback `onShowMenu()`), and top-edge south swipe calls `onSwipeShowMenu(ges)`. In Phase 5B, add hold-on-`Menu` as a direct stock menu escape hatch.
+
+#### Lazy one-shot `setUpdateItemTable()` & `reader_menu_order.lua`
+- Top tabs in `KO/ui/elements/reader_menu_order.lua:4-12` (matching `ReaderMenu:getDefaultMenuButtons()` at `KM/readermenu.lua:54-77`):
+  - `navi` (`table_of_contents`, `bookmarks`, `book_map`, `page_browser`, `go_to`, `skim_to`, `autoturn`, `go_to_previous_location`, `go_to_next_location`, `L13-30`)
+  - `typeset` (`document_settings`, `set_render_style`, `style_tweaks`, `change_font`, `typography`, `switch_zoom_mode`, `page_overlap`, `highlight_options`, `L45-64`)
+  - `setting` (`frontlight`, `night_mode`, `network`, `screen`, `taps_and_gestures`, `navigation`, `document`, `language`, `device`, `status_bar`, `L65-80`)
+  - `tools` (`read_timer`, `calibre`, `exporter`, `statistics`, `progress_sync`, `cloudstorage`, `profiles`, `more_tools`, `L169-196`)
+  - `search` (`search_settings`, `dictionary_lookup`, `vocabbuilder`, `wikipedia_lookup`, `translate_current_page`, `fulltext_search`, `fulltext_search_findall_results`, `bookmark_search`, `L197-220`)
+  - `filemanager` (empty action tab, `L221`)
+  - `main` (`history`, `open_previous_document`, `favorites`, `collections`, `bookmark_browser`, `book_status`, `book_info`, `ota_update`, `help`, `exit_menu`, `L222-239`)
+- Plugins register in `init()` via `registerToMainMenu(self)` (`KM/readermenu.lua:577-584`). `setUpdateItemTable()` (`:176-352`) runs lazily on first open: invokes `widget:addToMainMenu(self.menu_items)` (`:340-345`: `bookorbit` adds `menu_items.bookorbit` and optional `bookorbit_tab`, `BO/bookorbit_main_menu.lua:337-383`; `orbitreader` adds `menu_items.orbitreader`, `OR/main.lua:697-814`), then `MenuSorter:mergeAndSort("reader", self.menu_items, require("ui/elements/reader_menu_order"))` (`:348-351`) **destructively nils `self.menu_items`**.
+- **One-shot invariant:** Always guard `if menu.tab_item_table == nil then menu:setUpdateItemTable() end` — never call `setUpdateItemTable()` unconditionally while `tab_item_table` is non-nil (only `teardownMenu()` resets it at `:514`).
+
+#### Cleanup paths
+- `ReaderMenu` has **no** `onCloseMenu` method. Actual cleanup methods:
+  - `ReaderMenu:onCloseReaderMenu()` (`KM/readermenu.lua:433-440`): saves `last_tab_index`, calls `onSaveSettings()`, closes `self.menu_container`, sets `self.menu_container = nil`.
+  - `ReaderMenu:onTapCloseMenu()` (`:505-508`): calls `onCloseReaderMenu()` **and** fires `Event:new("CloseConfigMenu")`.
+
+#### `show_bottom_menu` & unified `ui.menu` hook ownership
+- Stock fires `ShowConfigMenu` at three sites: `onSwipeShowMenu` (`KM/readermenu.lua:474-476`), `onTapShowMenu` (`:485-487`), and `onPressMenu` (`:494-496` — **currently missed by `OR/main.lua:520-534`**!).
+- **Unified `ui.menu` wrapper in `OR/main.lua`:** One single wrapper owns `ui.menu.{ onTapShowMenu, onSwipeShowMenu, onPressMenu, onShowMenu, onCloseReaderMenu, onRebuildMenu }` so toggling `sys_menu` and `config_sheet` in any order cannot scramble `rawget` unwind checks:
+  - **`sys_menu = true`:** `onTapShowMenu` / `onSwipeShowMenu` / `onPressMenu` open `OrbitSysMenu` directly **without** calling stock (suppressing `ShowConfigMenu` so `OrbitSysMenu` opens alone; `_menu_opening` stays `false`).
+  - **`sys_menu = false` (or `Stock menu…` invoked):** sets `plugin._menu_opening = true` + stock bypass, fires `ShowConfigMenu` when `Device:isTouchDevice() and G_reader_settings:nilOrTrue("show_bottom_menu")` (pairing stock `ConfigDialog` + `TouchMenu`), calls stock `onShowMenu`, then clears both flags.
+  - **`do_not_show == true` pass-through:** `onShowMenu(this, tab_index, do_not_show)` MUST delegate directly to stock whenever `do_not_show` is truthy (`onMenuSearch` / `onRebuildMenu`).
+  - **`onCloseReaderMenu`:** closes any open `OrbitSysMenu` (saving `last_tab_index`) and forwards to stock `onCloseReaderMenu`.
+  - **`onRebuildMenu`:** if `OrbitSysMenu` is open, snapshots nav state, closes it, calls stock `onRebuildMenu` (clearing `tab_item_table`), and reopens `OrbitSysMenu` on `nextTick`.
+
+---
+
+### 10.2 Dynamic `TouchMenu` Item Schema & `touchmenu_instance` Contract (`KO/`, `AL/`, `KI/`, `FD/`)
+
+#### Complete schema (`KO/ui/widget/touchmenu.lua`, `KO/ui/widget/menu.lua:1608-1622`, `KO/ui/widget/container/inputcontainer.lua:377-409`)
+- **Tab-level (`tab_item_table[i]`):** `id`, `icon`, `remember` (`false` skips auto-restore), `callback()` (0-arg action tabs such as `filemanager` and `bookorbit_tab`).
+- **List-level:** `max_per_page`, `ignored_by_menu_search`, `open_on_menu_item_id_func`, `needs_refresh` + `refresh_func()` (`touchmenu.lua:811-813`).
+- **Item-level:** `text` (filter `"KOMenu:separator"` sentinel), `text_func()`, `text_star_func()`, `font_func(orig_size)`, `enabled` (only explicit `false` disables), `enabled_func()`, `checked`, `checked_func()` (marks checkable), `radio`, `separator`, `sub_item_table`, `sub_item_table_func()`, `checkmark_callback()` (0-arg, triggers instead of submenu open when tapping check strip), `tap_input` / `tap_input_func()`, `callback(touchmenu_instance)` / `callback_func()`, `keep_menu_open`, `check_callback_updates_menu`, `check_callback_closes_menu`, `hold_input` / `hold_input_func()`, `hold_callback(touchmenu_instance, item)` / `hold_callback_func()`, `hold_keep_menu_open` (default `nil` = keep open; only explicit `false` closes before hold action), `help_text`, `help_text_func(self)` (note: receives `TouchMenu` when enabled; `ReaderFooter` at `KM/readerfooter.lua:751, 1083-1086` opens an `InputDialog`, calls `touchmenu_instance:updateItems()`, and returns `nil`!). Note: `dim` is **not** used by `TouchMenu`.
+
+#### Exhaustive `touchmenu_instance` contract
+- **KOReader core (`KO/`):** `:updateItems()` (83 call sites, 0 args) and `:closeMenu()` (6 call sites: `KM/readerbookmark.lua:85`, `KM/readerlink.lua:481,496`, `KM/readerstyletweak.lua:1220`, `KM/readertoc.lua:1481,1496`).
+- **Third-party plugins (`FD/main.lua:5348-6522`, `KI/lib/bookshelf_settings.lua:1210-1215, 4989`, `KI/main.lua:130-131, 523`):** mutate in-place **or** reassign **`.item_table`** before calling `:updateItems()`, and read **`.show_parent`** to close/re-show the menu container around live editors.
+- **Shim requirements on `OrbitSysMenu` (extending `InputContainer`):** expose `:updateItems()` (idempotent; re-syncs top of nav stack if `self.item_table` was reassigned), `:closeMenu()` (idempotent), `.item_table`, `.show_parent = self`, `.tab_item_table`, `.page`, `:backToUpperMenu()`, `:switchMenuTab()`, and inherit `:onInput(spec)` / `:closeInputDialog()`.
+- **Tap priority (`touchmenu.lua:878-934`):** (1) `checkmark_callback` (updates + stays open) → (2) `tap_input`/`tap_input_func` (closes before `onInput` unless `keep_menu_open`) → (3) `sub_item_table`/`sub_item_table_func` (drill-down if `# > 0`, skips `callback`) → (4) `callback`/`callback_func(self)`: if `checked or checked_func`, stays open and auto-calls `updateItems()` unless `check_callback_updates_menu` or `check_callback_closes_menu`; else if `keep_menu_open`, stays open without auto-refresh; else closes **after** `callback(self)`.
+- **Hold priority (`touchmenu.lua:237-249, 936-977`):** disabled items show `help_text_func(self) or help_text` and stay open. Enabled items: (1) `hold_input`/`hold_input_func` (closes first only if `hold_keep_menu_open == false`) → (2) `hold_callback`/`hold_callback_func(self, item)` (closes first only if `hold_keep_menu_open == false`) → (3) `help_text_func(self) or help_text` (no popup if `nil`).
+- **Donor note:** `AL/aleph_topbar.lua:332-454` patches `TouchMenu` globally rather than walking it; `KI/kindleui_settings.lua:1169-1323` is a standalone walker.
+
+---
+
+### 10.3 Dedicated BookOrbit Client / Appliance Routing (`BO/`, `KO/`, `KM/`)
+
+#### FileManager drop-out paths & exit actions
+- **`Event:new("Home")` → `ReaderUI:onHome()` (`KO/apps/reader/readerui.lua:935-941`):** Triggered by hardware `Home` key (`:551`), Dispatcher `filemanager` (`KO/dispatcher.lua:67`), `ReaderBack:onBack()` (`KM/readerback.lua:172-175`), stacked widget `onHome` daisy-chains (`inputcontainer.lua:410-437`, `touchmenu.lua:1007-1014`, `menu.lua:1460-1468`), and BookOrbit's own `"File browser"` action (`BO/bookorbit_main_menu.lua:458-465`).
+- **Direct `onClose() + showFileManager()` paths (bypass `Event:new("Home")`):** stock `ReaderMenu` `filemanager` tab (`KM/readermenu.lua:65-75`) and `ReaderStatus:openFileBrowser()` (`KM/readerstatus.lua:169-173`, end-of-book actions). Leave `ReaderUI:showReader()` failure fallbacks (`readerui.lua:672, 734, 754, 764`) untouched (no active document).
+- **Exit-tab actions (`KO/ui/elements/common_exit_menu_table.lua:8-57`):** `restart_koreader` → `UIManager:broadcastEvent(Event:new("Restart"))` (`:21-26`), `sleep` → `UIManager:suspend()` (`:32-39`), `reboot` → `UIManager:askForReboot()` (`:40-48`), `poweroff` → `UIManager:askForPowerOff()` (`:49-57`), `exit` → `UIManager:broadcastEvent(Event:new("Exit"))` (`:15-20`).
+
+#### BookOrbit Home mode & `PluginShare` contract
+- **Only two `PluginShare` keys exist in `BO/`:**
+  1. `PluginShare.bookorbit_return_home`: cleared in reader `init()` (`BO/main.lua:194-195`), written in `onCloseWidget()` (`:1465-1468`) when `catalog_auto_open == "home" and not self.skip_return_home_once`, consumed within `10s` by FM `onShow()` (`:1395-1405`).
+  2. `PluginShare.bookorbit_auto_open_done`: guards once-per-process startup auto-open (`:927-935`).
+- **Critical correction:** `bookorbit_skip_return_home_once` is **NOT** a `PluginShare` key — it is an **instance field `bo.skip_return_home_once`** on `ui.bookorbit` (`BO/bookorbit_main_menu.lua:458-465`, `BO/main.lua:1466`).
+- `openBookOrbit()` → `browseCatalog(false)` → `openCatalogBrowser()` (`BO/main.lua:1199-1235`) overlays `BookOrbitCatalog` on top of the still-open `ReaderUI` without closing the book. Picking a book routes through `ui:switchDocument(local_path)` (`BO/bookorbit_catalog_download.lua:353-373`), which never emits `Home`.
+
+#### Live per-book **`Sync now`** bridge
+- Use **`bo:onBookOrbitSyncBook({ quiet = true, on_done = cb })`** (`BO/main.lua:1262-1281`; mirrors `BO/bookorbit_book_sheet.lua:318-342`), with fallback `Event:new("BookOrbitSyncBook")` — **NOT** `BookOrbitSyncNow` (heavy full-library sweep).
+- Passing `quiet = true` suppresses the modal `"Progress was not changed."` notice (`BO/bookorbit_book_sync.lua:206-245`) while still passing `err` to `on_done(err)` (format via `bo:syncErrorLabel(err)`) and preserving conflict prompts.
+
+#### Reversible `client_mode = true` contract
+- **Native dispatch order:** `WidgetContainer:handleEvent` (`KO/ui/widget/container/widgetcontainer.lua:80-88, 100-106`) propagates `Event:new("Home")` to child plugins **before** `ReaderUI:onHome()`, so `OrbitReader:onHome()` intercepts cleanly with **zero `ReaderUI` monkeypatching**.
+- **Guard order in `OrbitReader:onHome()`:**
+  1. Return `false` unless `self.active and self:getSetting("client_mode") and self.ui and self.ui.document`.
+  2. Resolve `bo = Bridge.instance(self.ui)`; return `false` if `nil` (never trap the user without BookOrbit).
+  3. If `bo.skip_return_home_once or self._allow_filemanager_once`, clear `self._allow_filemanager_once = nil` and return `false`.
+  4. **Mandatory repaint unfreeze:** call **`UIManager:setSuspendRepaints(false)`** before returning `true` (avoiding the 2-second repaint freeze + watchdog flash left by stacked `onHome` daisy-chains at `KO/ui/uimanager.lua:166-195`).
+  5. Close open Orbit floating UI, invoke `Bridge.openDashboard(self.ui)`, return `true`.
+- **Explicit `"KOReader File Browser"` escape:** set **both** `bo.skip_return_home_once = true` (preventing immediate bounce-back when `catalog_auto_open == "home"`) **and** `self._allow_filemanager_once = true` before emitting `Event:new("Home")`.
+- Optional instance-level shadow on `ui.status.openFileBrowser` (`KM/readerstatus.lua:169-173`) to route end-of-book `"File browser"` to BookOrbit when `client_mode = true`; never hook `ReaderUI:showFileManager`.
+
+---
+
+### 10.4 Inline Frontlight / Warmth & Quick Device Controls (`KO/`, `AL/`, `OR/`)
+
+#### `Device`, `BasePowerD` & `AndroidPowerD` APIs
+- **Capabilities (`KO/device/generic/device.lua:111-114, 373-375, 994-996`):** `hasFrontlight()`, `hasNaturalLight()`, `hasNaturalLightMixer()`, `hasNaturalLightApi()`, `ambientBrightnessLevel()`. (No `hasSeamlessNaturalLight` / `hasLightSensor`.)
+- **Brightness (`KO/device/generic/powerd.lua:7-28, 108-167, 210-226, 318-323`):** always **native** `[fl_min, fl_max]`; `isFrontlightOn()`, `frontlightIntensity()`, `setIntensity(v)`, `toggleFrontlight()`, `turnOffFrontlight()`, `turnOnFrontlight()`, `updateResumeFrontlightState()`.
+- **Warmth scale asymmetry (`KO/device/generic/powerd.lua:10-12, 38, 169-175, 228-252`):** `fl_warmth_min`/`fl_warmth_max` are native, while `frontlightWarmth()` / `setWarmth(w)` use KOReader's normalized `0..100` scale via `toNativeWarmth(ko)` / `fromNativeWarmth(nat)`.
+- **Critical `PowerD` traps:**
+  1. `turnOnFrontlight()` silently returns `false` when `fl_intensity == fl_min` (`generic/powerd.lua:159`): `"Off"` MUST call `turnOffFrontlight()` (preserving `fl_intensity`); toggling on when `toggleFrontlight()` fails falls back to `setIntensity(last_nonzero or math.max(fl_min + 1, ...))`.
+  2. Always call `powerd:updateResumeFrontlightState()` (`:117-120`) after interactive changes so suspend/resume doesn't revert them.
+  3. Step warmth in native units with a wide-range guard (`if delta ~= 0 and fromNativeWarmth(nxt) == cur_ko then nxt = toNativeWarmth(cur_ko + sign) end`) for `fl_warmth_max > 100` (e.g. Android `0..255`).
+- **Android / Onyx Boox specifics (`KO/device/android/powerd.lua:4-93`, `KO/device/android/device.lua:85-86, 524-552`):**
+  - `hasFrontlight = android.hasLights`, `hasNaturalLight = android.isWarmthDevice` (`android/device.lua:85-86`).
+  - `AndroidPowerD` defaults `fl_min = 0, fl_max = 100` scaled by `bright_diff = getScreenMaxBrightness() - getScreenMinBrightness()`, raising `fl_min = math.ceil(min_bright * fl_max / bright_diff)` when `min_bright ~= 0` (`android/powerd.lua:22-31`).
+  - `setIntensityHW()` calls `android.enableFrontlightSwitch()` (`:15`); `setWarmthHW()` caches `self.fl_warmth_native` (`:49-52`); on `android.hasStandaloneWarmth()`, `turnOffFrontlightHW()` sets warmth to `fl_warmth_min` and `turnOnFrontlightHW()` restores `fl_warmth_native` and returns `false` unconditionally (`:68-91`) — re-read `powerd:isFrontlightOn()` after toggling rather than trusting return value alone.
+  - `Device:showLightDialog()` (`android/device.lua:524-552`) defers `_showLightDialog()` to `nextTick`, opens Android's native Java `LightDialog` (`android.lights.showDialog(...)`), polls `dialogState()`, and on `ALIGHTS_DIALOG_OK` reloads `frontlightIntensityHW()`/`frontlightWarmthHW()` and broadcasts `FrontlightStateChanged`.
+- **Quick settings menu entries (`KO/ui/elements/common_settings_menu_table.lua`):** `frontlight` emits `Event:new("ShowFlDialog")` (`:32-39`), `night_mode` emits `ToggleNightMode` (`:259-265`), `network` delegates to `NetworkMgr:getMenuTable` (`:266-269`), `screen_rotation` loads `screen_rotation_menu_table.lua` (`:273`), and `fullscreen` calls `Device:toggleFullscreen()` (`:304-322`).
+
+#### Cleanest reversible hook strategy
+- Shadow **`ui.devicelistener.onShowFlDialog`** strictly at the instance level (`KO/apps/reader/readerui.lua:452-456`, `KO/device/devicelistener.lua:59, 196-198`, returning `true` when handled — **never** patch singleton `Device.showLightDialog`).
+- Update `OR/orbit_overlay.lua:499-506` to emit `ui:handleEvent(Event:new("ShowFlDialog"))` (falling back to `Device:showLightDialog()` only if `not ui.devicelistener`).
+- Wrap both capability probing and runtime writes in `pcall`, falling back to saved stock `onShowFlDialog` / `Device:showLightDialog()`, and include a `"Stock…"` escape pill for Aura One `NaturalLightWidget` / Android native `LightDialog`.
+
+---
+
+### 10.5 Proposed Phase 5B Module Design, Gear Toggles & Smoke-Suite Invariants
+
+| Module | Interface | Hooked Instance Methods |
+|---|---|---|
+| `orbit_sysmenu.lua` | `OrbitSysMenu.open(ui, plugin, tab)`, `.close(ui)`, `.current(ui)` | *(driven by unified `ui.menu` hook in `main.lua`)* |
+| `orbit_frontlight.lua` | `OrbitFrontlight.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.open(ui, plugin)`, `.close(ui)` | `ui.devicelistener.onShowFlDialog` |
+| `main.lua` | Unified `ui.menu` hook, `OrbitReader:onHome()`, `Bridge.syncBook(ui, opts)` | `ui.menu.{ onTapShowMenu, onSwipeShowMenu, onPressMenu, onShowMenu, onCloseReaderMenu, onRebuildMenu }` (+ optional `ui.status.openFileBrowser`) |
+
+- **`orbit_sysmenu.lua` (3-tab BookOrbit sheet: `Book · Device · System`):**
+  - `Book`: title/author header + `← BookOrbit`, `This book`, `Sync now` (`Bridge.syncBook`), curated 1-tap rows (`Typography & Style`, `Table of Contents`, `Bookmarks & Notes`, `Search in Book`, `Document Info`, `Page Browser`, `Book Map`, `Skim Document`, `Autoturn`).
+  - `Device`: `Frontlight & Warmth` (when `Device:hasFrontlight()`), `Night Mode`, `Full E Ink Refresh`, `Rotation`, `Wi-Fi`, `SSH Server` (when present), `OrbitReader Settings`.
+  - `System`: dynamic paginated drill-down explorer over `ui.menu.tab_item_table` with breadcrumbs, BookOrbit check/radio indicators, `touchmenu_shim` (`updateItems`, `closeMenu`, `.item_table`, `.show_parent = self`, `onInput`), hold-callback/help support, plus explicit `Stock Menu…`, `KOReader File Browser` (sets `bo.skip_return_home_once = true` + `_allow_filemanager_once = true`), `Sleep`, `Restart KOReader`, and `Exit KOReader`.
+- **`orbit_frontlight.lua`:** on/off toggle, `[−] value [+]` steppers for brightness and warmth (when `hasNaturalLight()`), quick presets (`Off / Dim / Reading / Bright`), `pcall` fallback, and `Stock…` escape.
+- **`main.lua` Gear toggles (`orbitreader.lua`, zero `G_reader_settings` writes):** `sys_menu = true`, `frontlight_card = true`, `client_mode = true`.
+- **New `tests/smoke.lua` invariants to enforce before Phase 5B code:**
+  1. **Unified `ui.menu` hook ownership & toggle permutations:** toggling `sys_menu` and `config_sheet` in both orders restores exact `rawget` slots on `ui.menu` and `ui.config` with `gsettings_writes == 0`; `sys_menu = true` suppresses `ShowConfigMenu` on tap/swipe/`onPressMenu`; `Stock menu…` sets `_menu_opening` and pairs stock `ConfigDialog` + `TouchMenu`; `onShowMenu(nil, true)` passes straight through to stock; `setUpdateItemTable()` called at most once while `tab_item_table` is non-nil.
+  2. **`touchmenu_shim` compatibility:** `checked_func` stays open + auto `updateItems`; `check_callback_updates_menu` / `check_callback_closes_menu`; `keep_menu_open`; non-checkable auto-close after `callback`; `hold_keep_menu_open` default keep-open vs explicit `false`; `hold_callback(shim, item)` 2nd arg; `help_text_func(shim)` returning `nil`; plugin reassigning `shim.item_table` + `updateItems()`; `shim.show_parent == sheet`; `checkmark_callback`; `sub_item_table_func`; `needs_refresh`/`refresh_func`.
+  3. **Client-mode & `BookOrbit` home lifecycle:** `OrbitReader:onHome()` runs before `ReaderUI:onHome()`, clears `UIManager:setSuspendRepaints(false)`, routes to `Bridge.openDashboard(ui)` when `client_mode = true` and BookOrbit available; passes through when `client_mode = false`, BookOrbit absent, or `bo.skip_return_home_once == true`; Orbit's `"KOReader File Browser"` escape sets both `bo.skip_return_home_once = true` and `_allow_filemanager_once = true`; `Bridge.syncBook` calls `bo:onBookOrbitSyncBook({ quiet = true, ... })` (single dispatch, fallback `BookOrbitSyncBook`).
+  4. **Frontlight & `PowerD` invariants:** `ui.devicelistener.onShowFlDialog` intercepts `ShowFlDialog` (including from `OrbitOverlay` Light pill) without touching `Device.showLightDialog`; Off calls `turnOffFrontlight()` (preserving `fl_intensity`); toggling on when `fl_intensity == fl_min` falls back to non-zero intensity; `updateResumeFrontlightState()` runs on every change; wide-range warmth (`0..255`) avoids stall rounding; throwing `powerd` triggers clean `pcall` fallback to stock `onShowFlDialog`; disabling restores `rawget(ui.devicelistener, "onShowFlDialog") == nil`.
+
+#### Phase 5B implementation notes
+- **Icons:** added 5 stroke SVGs (`sync`, `sun`, `refresh`, `power`, `check`) in `orbitreader.koplugin/icons/` using explicit `stroke="#000000"` and `fill="none"`.
+- **Unified `ui.menu` ownership (`main.lua`):** consolidated all 6 `ui.menu` shadows (`onTapShowMenu`, `onSwipeShowMenu`, `onPressMenu`, `onShowMenu`, `onCloseReaderMenu`, `onRebuildMenu`) into `self._menu_hook`, removing the split menu shadow from `installConfigSheetHook()`. Toggling `sys_menu` and `config_sheet` in any order keeps exact `rawget` unwind symmetry.
+- **Dedicated client routing (`main.lua`):** `OrbitReader:onHome()` clears `UIManager:setSuspendRepaints(false)` before routing to `Bridge.openDashboard(ui)` (returning `false` when `client_mode = false`, BookOrbit is absent, or `bo.skip_return_home_once` / `_allow_filemanager_once` is set). `openFileBrowserEscape()` sets both `bo.skip_return_home_once = true` and `_allow_filemanager_once = true`. `ui.status.openFileBrowser` is shadowed instance-locally while `client_mode = true`.
+- **`Bridge.syncBook` (`main.lua`):** invokes `bo:onBookOrbitSyncBook({ quiet = true, on_done = cb })` once (fallback `BookOrbitSyncBook`), displaying a brief `Notification` toast on completion or error via `bo:syncErrorLabel(err)`.
+- **Overlay updates (`orbit_overlay.lua`):** Light pill emits `ShowFlDialog` when `ui.devicelistener` exists; `≡ Menu` tap calls `ui.menu:onShowMenu()` directly (works in swipe-only mode); `≡ Menu` hold invokes `plugin:openStockMenu()`.
+
+#### Final v1.0.0 visual cohesion updates
+- **Top-hung `OrbitSysMenu` (`orbit_list_ui.lua`, `orbit_sysmenu.lua`):** switched to `anchor = "top"` matching BookOrbit's `MenuSheet` — flush at `y = 0` with `bottom_only = true` (`Theme.RoundedBox` / `Theme.fillBottomRounded`, square top corners, `16 dp` bottom corners, side/bottom firm border without a top border) on narrow viewports (`LW < 700`), and centered at `y = px(24)` on wide viewports (`LW >= 700`). Captures a single `0.62` lightened `backdrop_bb` scrim on open (re-captured only on `onSetDimensions`, freed synchronously on close before `tickAfterNext` BookOrbit snapshots, and full-screen dirtied via `Theme.dirtyUnder(self.ui, nil)`), closes on `north` swipe (ignoring `south`), includes a header search icon button (`header_search`) and close `✕`, and renders rows inside grouped `12 dp` rounded section cards with internal `INK.gb` hairline dividers.
+- **Shared `Theme.statusCluster` (`orbit_theme.lua`, `orbit_overlay.lua`, `orbit_sysmenu.lua`):** replaced plain `"Wi-Fi · % · HH:MM"` text with a reusable immutable `HorizontalGroup` matching BookOrbit's header cluster: `orbit.wifi` / `orbit.wifi-off` icon (`15 dp`, dimmed when off), live-painted `Theme.BatteryIcon` (`21×11 dp` rounded outline, `2×4.5 dp` terminal nub, proportional `0..100%` fill bar, and charging tick), regular-weight muted `INK.g4` percentage, and bold primary-ink clock via `datetime.secondsToHour` honoring `twelve_hour_clock` (no middle dots).

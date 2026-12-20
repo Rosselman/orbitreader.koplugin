@@ -206,7 +206,7 @@ end
 function TextWidget:getBaseline() return 16 end
 function TextWidget:paintTo(bb, x, y)
     assert(type(x) == "number" and type(y) == "number", "text paint coords")
-    rec("text", self.text, self.fgcolor)
+    rec("text", self.text, self.fgcolor, self.bold == true)
 end
 local IconWidget = Widget:extend{}
 function IconWidget:init() rec("icon", self.icon or self.file) end
@@ -238,9 +238,15 @@ end
 BB.gray = function(f) return color("gray:" .. tostring(f)) end
 
 local paint_calls = {}
+local bb_stats = { copies = 0, copy_frees = 0, active_copies = {} }
 local FakeBB = {}
 FakeBB.__index = FakeBB
 local function newBB(w, h) return setmetatable({ w = w or 1072, h = h or 1448 }, FakeBB) end
+local function activeCopiedBBCount()
+    local n = 0
+    for _ in pairs(bb_stats.active_copies) do n = n + 1 end
+    return n
+end
 local function checkArgs(name, x, y, w, h, c)
     assert(type(x) == "number" and type(y) == "number" and type(w) == "number" and type(h) == "number",
         name .. ": non-numeric geometry")
@@ -255,24 +261,101 @@ function FakeBB:paintBorder(x, y, w, h, bw, c, r) checkArgs("paintBorder", x, y,
 function FakeBB:paintBorderRGB32(x, y, w, h, bw, c, r) checkArgs("paintBorderRGB32", x, y, w, h, c) end
 function FakeBB:colorblitFrom() paint_calls.colorblit = (paint_calls.colorblit or 0) + 1 end
 function FakeBB:colorblitFromRGB32() paint_calls.colorblitRGB = (paint_calls.colorblitRGB or 0) + 1 end
+function FakeBB:copy()
+    local c = setmetatable({ w = self.w, h = self.h, _is_copy = true }, FakeBB)
+    bb_stats.copies = bb_stats.copies + 1
+    bb_stats.active_copies[c] = true
+    return c
+end
+function FakeBB:lightenRect(x, y, w, h, amt)
+    assert(type(x) == "number" and type(y) == "number" and type(w) == "number" and type(h) == "number",
+        "lightenRect: non-numeric geometry")
+    assert(type(amt) == "number", "lightenRect: non-numeric amount")
+    rec("bb_lighten", amt)
+end
+function FakeBB:blitFrom(src)
+    assert(src ~= nil and not src._freed, "blitFrom freed BlitBuffer")
+    rec("bb_blitfrom")
+end
 function FakeBB:fill() end
-function FakeBB:free() end
+function FakeBB:free()
+    assert(not self._freed, "BlitBuffer double free")
+    self._freed = true
+    if self._is_copy then
+        bb_stats.active_copies[self] = nil
+        bb_stats.copy_frees = bb_stats.copy_frees + 1
+    end
+end
 function FakeBB:getWidth() return self.w end
 function FakeBB:getHeight() return self.h end
 BB.new = function(w, h) return newBB(w, h) end
 
 -- Device
 local color_screen = false
+local has_natural_light = true
+local has_battery = true
+local battery_cap = 82
+local battery_charging = false
+local wifi_on = true
+local powerd = {
+    getCapacity = function() return battery_cap end, isCharging = function() return battery_charging end,
+    fl_min = 2, fl_max = 100, fl_intensity = 40, is_fl_on = true,
+    fl_warmth_min = 0, fl_warmth_max = 255, fl_warmth = 30, warmth_scale = 100 / 255,
+    resume_calls = 0, _throw = false,
+}
+function powerd:isFrontlightOn()
+    if self._throw then error("powerd boom") end
+    return self.is_fl_on == true
+end
+function powerd:frontlightIntensity()
+    if self._throw then error("powerd boom") end
+    return self.is_fl_on and self.fl_intensity or 0
+end
+function powerd:setIntensity(v)
+    if self._throw then error("powerd boom") end
+    self.fl_intensity = v
+    self.is_fl_on = v > self.fl_min
+    rec("fl_set_intensity", v)
+end
+function powerd:turnOffFrontlight()
+    if self._throw then error("powerd boom") end
+    -- Preserve fl_intensity, matching BasePowerD:turnOffFrontlight.
+    self.is_fl_on = false
+    rec("fl_turn_off")
+end
+function powerd:turnOnFrontlight()
+    if self._throw then error("powerd boom") end
+    -- BasePowerD guard: returns false when fl_intensity <= fl_min.
+    if self.fl_intensity <= self.fl_min then return false end
+    self.is_fl_on = true
+    rec("fl_turn_on")
+    -- AndroidPowerD:turnOnFrontlightHW() always returns false!
+    return false
+end
+function powerd:toNativeWarmth(ko) return math.floor(ko / self.warmth_scale + 0.5) end
+function powerd:fromNativeWarmth(nat) return math.floor(nat * self.warmth_scale + 0.5) end
+function powerd:frontlightWarmth()
+    if self._throw then error("powerd boom") end
+    return self.fl_warmth
+end
+function powerd:setWarmth(ko)
+    if self._throw then error("powerd boom") end
+    self.fl_warmth = math.max(0, math.min(100, ko))
+    rec("fl_set_warmth", self.fl_warmth)
+end
+function powerd:updateResumeFrontlightState()
+    self.resume_calls = self.resume_calls + 1
+    rec("fl_resume_state", self.resume_calls)
+end
+
 local Screen = {
+    bb = newBB(1072, 1448),
     getWidth = function() return 1072 end, getHeight = function() return 1448 end,
     getDPI = function() return 300 end,
     scaleBySize = function(_, v) return math.ceil(v * 1072 / 600) end,
     isColorScreen = function() return color_screen end,
     isColorEnabled = function() return color_screen end,
-}
-local powerd = {
-    getCapacity = function() return 82 end, isCharging = function() return false end,
-    isFrontlightOn = function() return true end,
+    refreshFull = function(_, x, y, w, h) rec("refresh_full", x, y, w, h) end,
 }
 local Device = {
     screen = Screen,
@@ -285,8 +368,12 @@ local Device = {
     hasKeys = function() return false end,
     hasEinkScreen = function() return true end,
     isAndroid = function() return false end,
+    hasBattery = function() return has_battery end,
     hasFrontlight = function() return true end,
+    hasNaturalLight = function() return has_natural_light end,
     hasWifiToggle = function() return true end,
+    canSuspend = function() return true end,
+    canRestart = function() return true end,
     hasClipboard = function() return true end,
     canShareText = function() return true end,
     doShareText = function(_, t) rec("share", t) end,
@@ -296,7 +383,10 @@ local Device = {
 }
 
 -- UIManager
-local UIManager = { _stack = {}, _queue = {} }
+local UIManager = { _stack = {}, _queue = {}, _repaints_suspended = false }
+function UIManager:setSuspendRepaints(b) self._repaints_suspended = b == true; rec("suspend_repaints", b == true) end
+function UIManager:suspend() rec("ui_suspend") end
+function UIManager:broadcastEvent(ev) rec("broadcast", ev.name) end
 function UIManager:show(w, ...)
     table.insert(self._stack, w)
     rec("show", w)
@@ -1021,7 +1111,13 @@ local stubs = {
         invert = function() bidi_depth = bidi_depth + 1; rec("bidi_invert", bidi_depth) end,
         resetInvert = function() bidi_depth = bidi_depth - 1; rec("bidi_reset", bidi_depth) end,
     },
-    ["ui/network/manager"] = { isWifiOn = function() return true end },
+    ["ui/network/manager"] = {
+        isWifiOn = function() return wifi_on end,
+        isConnected = function() return wifi_on end,
+    },
+    ["datetime"] = {
+        secondsToHour = function(_, twelve) return twelve and "12:43 PM" or "12:43" end,
+    },
     ["datastorage"] = { getSettingsDir = function() return "/tmp" end },
     ["luasettings"] = LuaSettings,
     ["logger"] = { warn = function(...) rec("warn", ...) end, dbg = function() end, info = function() end },
@@ -1161,10 +1257,146 @@ local function makeFooter()
     return footer
 end
 
+local DeviceListener = Widget:extend{}
+function DeviceListener:onShowFlDialog() rec("stock_fl_dialog"); return false end
+package.preload["device/devicelistener"] = function() return DeviceListener end
+
 local function makeMenuClass(ui)
     local ReaderMenu = Widget:extend{}
-    function ReaderMenu:onShowMenu() rec("showmenu"); self.menu_container = { menu = true }; UIManager:show(self.menu_container); return true end
+    function ReaderMenu:setUpdateItemTable()
+        rec("set_update_item_table")
+        -- Simulate MenuSorter destructively nilling self.menu_items.
+        local orbit_item = self.menu_items and self.menu_items.orbitreader
+        self.menu_items = nil
+        local checked_a = false
+        local checked_b = false
+        local checked_c = false
+        local radio_val = 1
+        local refreshed_once = false
+        local dynamic_sub = {
+            needs_refresh = true,
+            refresh_func = function()
+                refreshed_once = true
+                rec("submenu_refreshed")
+                return { { text = "Refreshed item", keep_menu_open = true, callback = function() rec("refreshed_cb") end } }
+            end,
+            { text = "Trigger refresh", sub_item_table = { { text = "Child", callback = function() end } } },
+        }
+        local third_party_items
+        third_party_items = {
+            {
+                text = "Reassign table",
+                keep_menu_open = true,
+                callback = function(shim)
+                    assert(shim.show_parent == shim, "shim.show_parent must be the menu sheet")
+                    shim.item_table = {
+                        { text = "Replaced item", keep_menu_open = true, callback = function() rec("replaced_cb") end },
+                    }
+                    shim:updateItems()
+                end,
+            },
+        }
+        self.tab_item_table = {
+            {
+                id = "navi",
+                { id = "go_to", text = "Go to page", callback = function() rec("nav_goto") end },
+                { id = "page_browser", text = "Page browser", callback = function() end },
+                { id = "book_map", text = "Book map", callback = function() end },
+                { id = "skim_to", text = "Skim", callback = function() end },
+                { id = "autoturn", text = "Autoturn", checked_func = function() return false end, callback = function() end },
+            },
+            {
+                id = "typeset",
+                { text = "KOMenu:separator" },
+                {
+                    text = "Check default",
+                    checked_func = function() return checked_a end,
+                    callback = function() checked_a = not checked_a; rec("chk_default") end,
+                },
+                {
+                    text = "Check updates menu",
+                    checked_func = function() return checked_b end,
+                    check_callback_updates_menu = true,
+                    callback = function(shim) checked_b = not checked_b; rec("chk_updates_menu"); shim:updateItems() end,
+                },
+                {
+                    text = "Check closes menu",
+                    checked_func = function() return checked_c end,
+                    check_callback_closes_menu = true,
+                    callback = function(shim) checked_c = not checked_c; rec("chk_closes_menu"); shim:closeMenu() end,
+                },
+                {
+                    text = "Radio 1", radio = true,
+                    checked_func = function() return radio_val == 1 end,
+                    callback = function() radio_val = 1 end,
+                },
+                {
+                    text = "Keep open action",
+                    keep_menu_open = true,
+                    callback = function() rec("keep_open_cb") end,
+                },
+                {
+                    text = "Auto close action",
+                    callback = function() rec("auto_close_cb") end,
+                },
+                {
+                    text = "Checkmark parent",
+                    checked_func = function() return checked_a end,
+                    checkmark_callback = function() checked_a = not checked_a; rec("checkmark_cb") end,
+                    sub_item_table = { { text = "Inside parent", callback = function() rec("inside_parent") end } },
+                },
+                {
+                    text = "Lazy submenu",
+                    sub_item_table_func = function()
+                        rec("sub_item_table_func")
+                        return { { text = "Dynamic child", callback = function() rec("dyn_child") end } }
+                    end,
+                },
+                {
+                    text = "Refreshable list",
+                    sub_item_table = dynamic_sub,
+                },
+                {
+                    text = "Hold keep open",
+                    hold_callback = function(shim, item) rec("hold_keep", item.text) end,
+                    callback = function() end,
+                },
+                {
+                    text = "Hold close first",
+                    hold_keep_menu_open = false,
+                    hold_callback = function(shim, item) rec("hold_close_first", item.text, UIManager:isWidgetShown(shim)) end,
+                    callback = function() end,
+                },
+                {
+                    text = "Footer-style help",
+                    help_text_func = function(shim) shim:updateItems(); rec("help_nil_ran"); return nil end,
+                    callback = function() end,
+                },
+                {
+                    text = "3rd-party plugin",
+                    sub_item_table = third_party_items,
+                },
+            },
+            {
+                id = "setting",
+                { id = "screen_rotation", text = "Rotation", sub_item_table = { { text = "Portrait", callback = function() end } } },
+                { id = "ssh", text = "SSH", checked_func = function() return false end, callback = function() end },
+                orbit_item or { id = "orbitreader", text = "OrbitReader", sub_item_table = {} },
+            },
+            { id = "tools", { text = "Stats", callback = function() end } },
+            { id = "search", { text = "Lookup", callback = function() end } },
+            { id = "filemanager", remember = false, callback = function() rec("fm_tab") end },
+            { id = "main", { id = "book_info", text = "Info", callback = function() end } },
+        }
+    end
+    function ReaderMenu:onShowMenu(tab_index, do_not_show)
+        rec("showmenu", tab_index, do_not_show)
+        self.menu_container = { menu = true }
+        if not do_not_show then UIManager:show(self.menu_container) end
+        return true
+    end
     function ReaderMenu:onTapShowMenu(ges)
+        if self.activation_menu == "swipe" then return end
         if G_reader_settings:nilOrTrue("show_bottom_menu") then ui:handleEvent(Event:new("ShowConfigMenu")) end
         return self:onShowMenu()
     end
@@ -1173,6 +1405,23 @@ local function makeMenuClass(ui)
         rec("swipemenu")
         if G_reader_settings:nilOrTrue("show_bottom_menu") then ui:handleEvent(Event:new("ShowConfigMenu")) end
         return self:onShowMenu()
+    end
+    function ReaderMenu:onPressMenu()
+        rec("pressmenu")
+        if G_reader_settings:nilOrTrue("show_bottom_menu") then ui:handleEvent(Event:new("ShowConfigMenu")) end
+        return self:onShowMenu()
+    end
+    function ReaderMenu:onCloseReaderMenu()
+        rec("close_reader_menu")
+        if self.menu_container then UIManager:close(self.menu_container); self.menu_container = nil end
+    end
+    function ReaderMenu:onRebuildMenu()
+        rec("rebuild_menu")
+        self.tab_item_table = nil
+        if self.menu_container then
+            self:onCloseReaderMenu()
+            self:onShowMenu(nil, true)
+        end
     end
     return ReaderMenu
 end
@@ -1347,8 +1596,15 @@ local function makeUI(o)
         { text = "Noto Serif", menu_item_id = "Noto Serif", callback = function() rec("setfont", "Noto Serif") end },
         { text = "Literata", menu_item_id = "Literata", callback = function() rec("setfont", "Literata") end },
     } }
-    ui.menu = makeMenuClass(ui):new{}
-    ui.menu.registerToMainMenu = function() rec("registermenu") end
+    ui.menu = makeMenuClass(ui):new{ menu_items = {}, tab_item_table = nil }
+    ui.menu.registerToMainMenu = function(_, w)
+        rec("registermenu")
+        if w.addToMainMenu then w:addToMainMenu(ui.menu.menu_items) end
+    end
+    ui.devicelistener = DeviceListener:new{ ui = ui }
+    local ReaderStatus = Widget:extend{}
+    function ReaderStatus:openFileBrowser() rec("status_open_fm") end
+    ui.status = ReaderStatus:new{ ui = ui }
     ui.config = ReaderConfig:new{ options = CreOptions, configurable = ui.document.configurable }
     function ui:registerTouchZones(zones)
         for _, z in ipairs(zones) do
@@ -1368,7 +1624,17 @@ local function makeUI(o)
     function ui:handleEvent(ev)
         table.insert(self.events, ev)
         local name, a = ev.name, ev.args
-        if name == "GotoPage" then
+        -- Match WidgetContainer:handleEvent propagation order: plugin receives events BEFORE ReaderUI!
+        if name == "Home" then
+            if self.plugin and self.plugin.onHome and self.plugin:onHome() then return true end
+            UIManager:setSuspendRepaints(false)
+            rec("readerui_home")
+            return true
+        elseif name == "ShowFlDialog" then
+            if self.devicelistener and self.devicelistener.onShowFlDialog then
+                return self.devicelistener:onShowFlDialog()
+            end
+        elseif name == "GotoPage" then
             self.current = a[1]
             if self.paging then self.paging.current_page = a[1] end
             if self.plugin then self.plugin:onPageUpdate(a[1]) end
@@ -1418,10 +1684,18 @@ local function reset()
     html_stats.allocs, html_stats.frees, html_stats.active = 0, 0, {}
     text_stats.allocs, text_stats.frees, text_stats.active = 0, 0, {}
     textbox_stats.allocs, textbox_stats.frees, textbox_stats.active = 0, 0, {}
+    bb_stats.copies, bb_stats.copy_frees, bb_stats.active_copies = 0, 0, {}
+    Screen.bb = newBB(1072, 1448)
+    has_battery = true; battery_cap = 82; battery_charging = false; wifi_on = true
     Trapper.defer = false
     Trapper._pending = {}
     bidi_depth = 0
     last_input_dialog = nil
+    UIManager._repaints_suspended = false
+    has_natural_light = true
+    powerd.fl_min = 2; powerd.fl_max = 100; powerd.fl_intensity = 40; powerd.is_fl_on = true
+    powerd.fl_warmth_min = 0; powerd.fl_warmth_max = 255; powerd.fl_warmth = 30
+    powerd.warmth_scale = 100 / 255; powerd.resume_calls = 0; powerd._throw = false
     DictQuickLookup.window_list = {}
 end
 
@@ -1446,7 +1720,15 @@ end
 -- =================================================================== tests
 print("orbitreader smoke suite")
 
--- ---------------------------------------------------------------- guard
+-- ---------------------------------------------------------------- meta & guard
+test("Meta: _meta.lua exposes name and v1.0.0 version", function()
+    local meta = dofile("orbitreader.koplugin/_meta.lua")
+    eq(meta.name, "orbitreader")
+    eq(meta.version, "1.0.0")
+    truthy(type(meta.fullname) == "string" and meta.fullname ~= "")
+    truthy(type(meta.description) == "string" and meta.description ~= "")
+end)
+
 test("ReaderUI guard: FileManager-like ui stays inert", function()
     reset()
     local fm = { file_chooser = {}, menu = { registerToMainMenu = function() rec("registermenu") end } }
@@ -1640,6 +1922,7 @@ test("Overlay: top-edge swipe down forwards to ReaderMenu", function()
     reset()
     local ui = makeUI()
     local plugin = newPlugin(ui)
+    plugin:setSetting("sys_menu", false); plugin:onSettingChanged("sys_menu")
     local ov = openOverlay(ui, plugin)
     ov:onOrbitSwipe(nil, { direction = "south", pos = { x = 500, y = 20 } })
     truthy(not UIManager:isWidgetShown(ov), "closed")
@@ -1908,7 +2191,8 @@ end)
 test("Sheet: show_bottom_menu pairing and open ReaderMenu use the stock dialog", function()
     reset()
     local ui = makeUI()
-    newPlugin(ui)
+    local plugin = newPlugin(ui)
+    plugin:setSetting("sys_menu", false); plugin:onSettingChanged("sys_menu")
     ui.menu:onTapShowMenu()
     eq(count("stockshow"), 1, "stock dialog for the menu pair")
     eq(Sheet.current(ui), nil)
@@ -1946,6 +2230,7 @@ test("Sheet hook: turning it off restores the class methods exactly", function()
     reset()
     local ui = makeUI()
     local plugin = newPlugin(ui)
+    plugin:setSetting("sys_menu", false); plugin:onSettingChanged("sys_menu")
     truthy(rawget(ui.config, "onShowConfigMenu"))
     truthy(rawget(ui.menu, "onTapShowMenu"))
     plugin:setSetting("config_sheet", false); plugin:onSettingChanged("config_sheet")
@@ -2988,6 +3273,555 @@ test("Search (CRE): yielding Trapper:wrap defers searchText and Aa 0-hit refresh
     eq(activeTextBoxCount(), 0)
 end)
 
+-- ------------------------------------------------------------- Phase 5B
+local OrbitFrontlight = require("orbit_frontlight")
+local OrbitSysMenu = require("orbit_sysmenu")
+
+local MENU_METHODS = { "onTapShowMenu", "onSwipeShowMenu", "onPressMenu", "onShowMenu", "onCloseReaderMenu", "onRebuildMenu" }
+
+local function holdSheetHit(widget, kind, pred)
+    for _, h in ipairs(widget.hits or {}) do
+        if h.action and h.action.kind == kind and (not pred or pred(h.action)) and h.dimen then
+            local pos = { x = h.dimen.x + math.floor(h.dimen.w / 2), y = h.dimen.y + math.floor(h.dimen.h / 2) }
+            widget:onHold(nil, { pos = pos })
+            return true
+        end
+    end
+    return false
+end
+
+test("Menu hook: toggle permutations restore exact rawget slots, suppress ShowConfigMenu, do_not_show, rebuild & Overlay hold", function()
+    reset()
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+
+    -- sys_menu = true suppresses ShowConfigMenu on tap, swipe, and onPressMenu.
+    ui.menu:onTapShowMenu()
+    truthy(OrbitSysMenu.current(ui) ~= nil, "onTapShowMenu opened OrbitSysMenu")
+    eq(count("stockshow"), 0); eq(Sheet.current(ui), nil)
+    OrbitSysMenu.close(ui)
+
+    -- Non-south swipe returns false without opening menu.
+    eq(ui.menu:onSwipeShowMenu({ direction = "west" }), false)
+    eq(OrbitSysMenu.current(ui), nil)
+    truthy(ui.menu:onSwipeShowMenu({ direction = "south" }))
+    truthy(OrbitSysMenu.current(ui) ~= nil)
+    eq(count("stockshow"), 0)
+    OrbitSysMenu.close(ui)
+
+    ui.menu:onPressMenu()
+    truthy(OrbitSysMenu.current(ui) ~= nil)
+    eq(count("stockshow"), 0)
+
+    -- onRebuildMenu closes and reopens OrbitSysMenu preserving tab state.
+    local sm = OrbitSysMenu.current(ui)
+    sm:switchMenuTab(2)
+    ui.menu:onRebuildMenu()
+    sm = OrbitSysMenu.current(ui)
+    truthy(sm ~= nil and sm.active_tab == 2, "reopened on Device tab after rebuild")
+    eq(count("set_update_item_table"), 2, "rebuilt once after teardownMenu cleared tab_item_table")
+    OrbitSysMenu.close(ui)
+
+    -- onShowMenu(nil, true) (do_not_show) passes straight through to stock.
+    clearLog()
+    ui.menu:onShowMenu(nil, true)
+    eq(count("showmenu"), 1)
+    eq(OrbitSysMenu.current(ui), nil)
+    ui.menu:onCloseReaderMenu()
+
+    -- openStockMenu pairs stock ConfigDialog + TouchMenu cleanly.
+    clearLog()
+    plugin:openStockMenu()
+    eq(count("stockshow"), 1)
+    eq(count("showmenu"), 1)
+    eq(plugin._menu_opening, false); eq(plugin._stock_menu_bypass, false)
+    ui.menu:onCloseReaderMenu()
+
+    -- Overlay hold on Menu pill opens stock menu directly.
+    local ov = openOverlay(ui, plugin)
+    clearLog()
+    ov:onOrbitHold(nil, { pos = hitCenter(ov, "menu") })
+    eq(count("stockshow"), 1); eq(count("showmenu"), 1)
+    ui.menu:onCloseReaderMenu()
+
+    -- Toggle permutation 1: off sys_menu first, then config_sheet.
+    plugin:setSetting("sys_menu", false); plugin:onSettingChanged("sys_menu")
+    truthy(rawget(ui.menu, "onTapShowMenu") ~= nil, "menu hook retained for config_sheet")
+    -- onPressMenu also pairs stock when sys_menu = false!
+    clearLog()
+    ui.menu:onPressMenu()
+    eq(count("stockshow"), 1); eq(count("showmenu"), 1)
+    ui.menu:onCloseReaderMenu()
+    plugin:setSetting("config_sheet", false); plugin:onSettingChanged("config_sheet")
+    eq(rawget(ui.config, "onShowConfigMenu"), nil)
+    for _, m in ipairs(MENU_METHODS) do eq(rawget(ui.menu, m), nil, "restored " .. m) end
+
+    -- Toggle permutation 2: on config_sheet + sys_menu, off config_sheet first, then sys_menu.
+    plugin:setSetting("config_sheet", true); plugin:onSettingChanged("config_sheet")
+    plugin:setSetting("sys_menu", true); plugin:onSettingChanged("sys_menu")
+    plugin:setSetting("config_sheet", false); plugin:onSettingChanged("config_sheet")
+    eq(rawget(ui.config, "onShowConfigMenu"), nil)
+    truthy(rawget(ui.menu, "onTapShowMenu") ~= nil, "menu hook retained for sys_menu")
+    plugin:setSetting("sys_menu", false); plugin:onSettingChanged("sys_menu")
+    for _, m in ipairs(MENU_METHODS) do eq(rawget(ui.menu, m), nil, "restored2 " .. m) end
+    eq(gsettings_writes, 0)
+end)
+
+test("SysMenu: Book/Device/System tabs, one-shot setUpdateItemTable & full touchmenu_shim matrix", function()
+    reset()
+    local ui = makeUI()
+    local bo_calls = {}
+    ui.bookorbit = {
+        ui = ui,
+        isLoggedIn = function() return true end,
+        onBookOrbitSyncBook = function(_, opts)
+            table.insert(bo_calls, opts)
+            if opts.on_done then opts.on_done(nil) end
+        end,
+    }
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+
+    ui.menu:onShowMenu()
+    local sm = OrbitSysMenu.current(ui)
+    truthy(sm and UIManager:isWidgetShown(sm))
+    eq(count("set_update_item_table"), 1, "one-shot lazy init")
+    sm:paintTo(newBB(), 0, 0)
+    -- Re-open does not call setUpdateItemTable again while tab_item_table is populated.
+    OrbitSysMenu.close(ui)
+    ui.menu:onShowMenu()
+    sm = OrbitSysMenu.current(ui)
+    eq(count("set_update_item_table"), 1, "never called while tab_item_table non-nil")
+    sm:paintTo(newBB(), 0, 0)
+
+    -- Book tab Sync now dispatches quiet = true + shows Notification toast.
+    clearLog()
+    truthy(tapSheetHit(sm, "bo_sync"))
+    eq(#bo_calls, 1)
+    eq(bo_calls[1].quiet, true)
+    truthy(count("notification", function(e) return e[1] == "Synced with BookOrbit" end) == 1)
+
+    -- Device tab rows paint cleanly & Full E Ink Refresh fires.
+    ui.menu:onShowMenu()
+    sm = OrbitSysMenu.current(ui)
+    sm:switchMenuTab(2)
+    sm:paintTo(newBB(), 0, 0)
+    clearLog()
+    truthy(tapSheetHit(sm, "curated", function(a) return a.label == "Full E Ink Refresh" end))
+    eq(count("refresh_full"), 1)
+
+    -- System tab: action tab `filemanager` omitted, `typeset` drills in, separator filtered.
+    ui.menu:onShowMenu()
+    sm = OrbitSysMenu.current(ui)
+    sm:switchMenuTab(3)
+    sm:paintTo(newBB(), 0, 0)
+    local has_fm_tab = false
+    for _, h in ipairs(sm.hits) do
+        if h.action and h.action.kind == "sys_tab" and h.action.tab.id == "filemanager" then has_fm_tab = true end
+    end
+    eq(has_fm_tab, false, "empty filemanager action tab skipped")
+    truthy(tapSheetHit(sm, "sys_tab", function(a) return a.tab.id == "typeset" end))
+    sm:paintTo(newBB(), 0, 0)
+    for _, h in ipairs(sm.hits) do
+        if h.action and h.action.kind == "sys_tap" then
+            truthy(h.action.item.text ~= "KOMenu:separator", "separator sentinel filtered")
+        end
+    end
+
+    local function hitAnyPage(act_fn, kind, pred)
+        for pg = 1, sm.plan.page_count do
+            if sm.page ~= pg then sm.page = pg; sm:_refresh() end
+            sm:paintTo(newBB(), 0, 0)
+            if act_fn(sm, kind, pred) then return true end
+        end
+        return false
+    end
+
+    -- Check default stays open & auto-updates; keep_menu_open stays open.
+    clearLog()
+    truthy(hitAnyPage(tapSheetHit, "sys_tap", function(a) return a.item.text == "Check default" end))
+    eq(count("chk_default"), 1); truthy(UIManager:isWidgetShown(sm))
+    sm:paintTo(newBB(), 0, 0)
+
+    truthy(hitAnyPage(tapSheetHit, "sys_tap", function(a) return a.item.text == "Check updates menu" end))
+    eq(count("chk_updates_menu"), 1); truthy(UIManager:isWidgetShown(sm))
+    sm:paintTo(newBB(), 0, 0)
+
+    truthy(hitAnyPage(tapSheetHit, "sys_tap", function(a) return a.item.text == "Keep open action" end))
+    eq(count("keep_open_cb"), 1); truthy(UIManager:isWidgetShown(sm))
+    sm:paintTo(newBB(), 0, 0)
+
+    -- Checkmark parent: tapping check badge triggers checkmark_callback WITHOUT entering submenu.
+    clearLog()
+    truthy(hitAnyPage(tapSheetHit, "sys_check", function(a) return a.item.text == "Checkmark parent" end))
+    eq(count("checkmark_cb"), 1)
+    eq(#sm.nav_stack, 1, "stayed on typeset list")
+    sm:paintTo(newBB(), 0, 0)
+
+    -- Hold keep open (default nil) passes 2nd `item` arg and stays open.
+    clearLog()
+    truthy(hitAnyPage(holdSheetHit, "sys_tap", function(a) return a.item.text == "Hold keep open" end))
+    eq(last("hold_keep")[1], "Hold keep open")
+    truthy(UIManager:isWidgetShown(sm))
+
+    -- help_text_func(shim) calling updateItems() and returning nil stays silent.
+    clearLog()
+    truthy(hitAnyPage(holdSheetHit, "sys_tap", function(a) return a.item.text == "Footer-style help" end))
+    eq(count("help_nil_ran"), 1); eq(count("info"), 0)
+
+    -- Lazy sub_item_table_func drills down.
+    sm:paintTo(newBB(), 0, 0)
+    truthy(hitAnyPage(tapSheetHit, "sys_tap", function(a) return a.item.text == "Lazy submenu" end))
+    eq(count("sub_item_table_func"), 1)
+    eq(#sm.nav_stack, 2)
+    sm:backToUpperMenu(false)
+    eq(#sm.nav_stack, 1)
+    sm:paintTo(newBB(), 0, 0)
+
+    -- needs_refresh + refresh_func fires on Back from child submenu.
+    truthy(hitAnyPage(tapSheetHit, "sys_tap", function(a) return a.item.text == "Refreshable list" end))
+    sm:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(sm, "sys_tap", function(a) return a.item.text == "Trigger refresh" end))
+    sm:paintTo(newBB(), 0, 0)
+    clearLog()
+    sm:backToUpperMenu(false)
+    eq(count("submenu_refreshed"), 1)
+    sm:paintTo(newBB(), 0, 0)
+    sm:backToUpperMenu(false)
+    sm:paintTo(newBB(), 0, 0)
+
+    -- 3rd-party plugin reassigns shim.item_table + checks shim.show_parent == shim.
+    truthy(hitAnyPage(tapSheetHit, "sys_tap", function(a) return a.item.text == "3rd-party plugin" end))
+    sm:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(sm, "sys_tap", function(a) return a.item.text == "Reassign table" end))
+    sm:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(sm, "sys_tap", function(a) return a.item.text == "Replaced item" end))
+    eq(count("replaced_cb"), 1)
+    sm:backToUpperMenu(false)
+    sm:paintTo(newBB(), 0, 0)
+
+    -- Hold close first (hold_keep_menu_open = false) closes BEFORE callback runs.
+    truthy(hitAnyPage(holdSheetHit, "sys_tap", function(a) return a.item.text == "Hold close first" end))
+    eq(last("hold_close_first")[2], false, "closed before hold_callback ran")
+
+    -- Check closes menu & non-checkable auto-close.
+    ui.menu:onShowMenu(); sm = OrbitSysMenu.current(ui)
+    sm:switchMenuTab(3); sm:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(sm, "sys_tab", function(a) return a.tab.id == "typeset" end))
+    sm:paintTo(newBB(), 0, 0)
+    truthy(hitAnyPage(tapSheetHit, "sys_tap", function(a) return a.item.text == "Auto close action" end))
+    eq(count("auto_close_cb"), 1)
+    truthy(not UIManager:isWidgetShown(sm), "non-checkable closed after callback")
+    eq(gsettings_writes, 0)
+end)
+
+test("Client mode: onHome intercepts before ReaderUI, clears suspendRepaints, honors escapes & ui.status hook", function()
+    reset()
+    local ui = makeUI()
+    local bo_dash = 0
+    ui.bookorbit = {
+        ui = ui,
+        openBookOrbit = function() bo_dash = bo_dash + 1 end,
+    }
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+
+    -- Suspended repaints from stacked widget Home unwind must be cleared!
+    UIManager:setSuspendRepaints(true)
+    ui:handleEvent(Event:new("Home"))
+    eq(UIManager._repaints_suspended, false, "setSuspendRepaints(false) called")
+    eq(bo_dash, 1, "routed Home to BookOrbit")
+    eq(count("readerui_home"), 0, "ReaderUI:onHome not reached")
+
+    -- End-of-book ui.status:openFileBrowser() routes to BookOrbit too.
+    ui.status:openFileBrowser()
+    eq(bo_dash, 2)
+    eq(count("status_open_fm"), 0)
+
+    -- bo.skip_return_home_once lets BookOrbit's own File browser escape pass through.
+    ui.bookorbit.skip_return_home_once = true
+    ui:handleEvent(Event:new("Home"))
+    eq(count("readerui_home"), 1)
+    ui.bookorbit.skip_return_home_once = nil
+
+    -- OrbitReader's explicit KOReader File Browser escape sets BOTH flags.
+    clearLog()
+    plugin:openFileBrowserEscape()
+    eq(ui.bookorbit.skip_return_home_once, true, "bo.skip_return_home_once set")
+    eq(count("readerui_home"), 1, "reached ReaderUI:onHome")
+    ui.bookorbit.skip_return_home_once = nil
+
+    -- client_mode = false passes through and restores rawget(ui.status, 'openFileBrowser').
+    plugin:setSetting("client_mode", false); plugin:onSettingChanged("client_mode")
+    eq(rawget(ui.status, "openFileBrowser"), nil)
+    clearLog()
+    ui:handleEvent(Event:new("Home"))
+    eq(count("readerui_home"), 1)
+    ui.status:openFileBrowser()
+    eq(count("status_open_fm"), 1)
+    eq(gsettings_writes, 0)
+end)
+
+test("Frontlight: AndroidPowerD quirks, wide warmth stall guard, presets, Overlay pill, Stock & pcall fallback", function()
+    reset()
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+    truthy(OrbitFrontlight.isEnabled(ui))
+
+    -- Overlay Light pill emits ShowFlDialog and opens OrbitFrontlight (NOT Device.showLightDialog).
+    local ov = openOverlay(ui, plugin)
+    ov:onOrbitTap(nil, { pos = hitCenter(ov, "light") })
+    local card = OrbitFrontlight.current(ui)
+    truthy(card and UIManager:isWidgetShown(card), "frontlight card shown")
+    eq(count("lightdialog"), 0, "singleton Device.showLightDialog untouched")
+    card:paintTo(newBB(), 0, 0)
+
+    -- Off calls turnOffFrontlight() preserving fl_intensity.
+    local resume_before = powerd.resume_calls
+    truthy(tapSheetHit(card, "toggle"))
+    eq(powerd.is_fl_on, false)
+    eq(powerd.fl_intensity, 40, "fl_intensity preserved on turnOff")
+    eq(count("fl_turn_off"), 1)
+    truthy(powerd.resume_calls > resume_before, "updateResumeFrontlightState called")
+
+    -- On re-reads isFrontlightOn() even though AndroidPowerD:turnOnFrontlightHW returns false.
+    card:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(card, "toggle"))
+    eq(powerd.is_fl_on, true)
+    eq(powerd.fl_intensity, 40)
+
+    -- On when fl_intensity <= fl_min falls back to > fl_min!
+    powerd.is_fl_on = false
+    powerd.fl_intensity = powerd.fl_min
+    card:turnOn()
+    eq(powerd.is_fl_on, true)
+    truthy(powerd.fl_intensity > powerd.fl_min, "fallback intensity > fl_min")
+
+    -- Wide-range (0..255) warmth ±1 step never stalls on rounding back to same 0..100 ko value.
+    local w_before = powerd.fl_warmth
+    truthy(card:stepWarmth(1))
+    truthy(powerd.fl_warmth > w_before, "warmth advanced past rounding stall")
+
+    -- Presets work.
+    card:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(card, "preset", function(a) return a.value == powerd.fl_min end))
+    eq(powerd.is_fl_on, false)
+    card:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(card, "preset", function(a) return a.value > 70 end))
+    eq(powerd.is_fl_on, true); truthy(powerd.fl_intensity > 70)
+
+    -- Stock… pill closes card and invokes stock onShowFlDialog.
+    card:paintTo(newBB(), 0, 0)
+    clearLog()
+    truthy(tapSheetHit(card, "stock"))
+    eq(OrbitFrontlight.current(ui), nil)
+    eq(count("stock_fl_dialog"), 1)
+
+    -- Throwing powerd triggers clean pcall fallback to stock onShowFlDialog.
+    powerd._throw = true
+    clearLog()
+    ui:handleEvent(Event:new("ShowFlDialog"))
+    eq(OrbitFrontlight.current(ui), nil)
+    eq(count("stock_fl_dialog"), 1)
+    powerd._throw = false
+
+    -- Disable restores exact rawget slot.
+    plugin:setSetting("frontlight_card", false); plugin:onSettingChanged("frontlight_card")
+    eq(rawget(ui.devicelistener, "onShowFlDialog"), nil)
+    eq(gsettings_writes, 0)
+end)
+
+test("Theme.statusCluster & RoundedBox bottom_only + OrbitOverlay status cluster", function()
+    reset()
+    local bb = newBB()
+    -- RoundedBox bottom_only with and without border.
+    for _, border in ipairs({ 0, 2 }) do
+        local box = Theme.RoundedBox:new{
+            width = 400, height = 120, radius = 20, bg = BB.COLOR_WHITE,
+            border = border, border_col = BB.COLOR_BLACK, bottom_only = true, Theme.span(1),
+        }
+        eq(box:getSize().h, 120)
+        box:paintTo(bb, 0, 0)
+    end
+
+    -- Exercise Wi-Fi on/off, charging true/false, 0%/50%/100%, monochrome & colour, 24h & 12h.
+    for _, is_col in ipairs({ false, true }) do
+        color_screen = is_col
+        for _, cap in ipairs({ 0, 50, 100 }) do
+            for _, w_on in ipairs({ true, false }) do
+                battery_cap = cap
+                wifi_on = w_on
+                battery_charging = (cap == 50)
+                G_reader_settings.data.twelve_hour_clock = (cap == 100)
+                clearLog()
+                local cl = Theme.statusCluster(nil, { palette = Theme.palette() })
+                local s = cl:getSize()
+                truthy(s.w > 0 and s.h > 0, "statusCluster size > 0")
+                cl:paintTo(bb, 0, 0)
+                local want_clock = (cap == 100) and "12:43 PM" or "12:43"
+                local saw_pct, saw_clock = false, false
+                for _, e in ipairs(log) do
+                    if e.kind == "text" then
+                        truthy(not tostring(e[1]):find("·", 1, true), "no middle dots in statusCluster: " .. tostring(e[1]))
+                        if e[1] == tostring(cap) .. "%" then
+                            eq(e[2], Theme.INK.g4, "battery % muted INK.g4")
+                            eq(e[3], false, "battery % regular weight")
+                            saw_pct = true
+                        elseif e[1] == want_clock then
+                            eq(e[2], Theme.INK.black, "clock primary ink")
+                            eq(e[3], true, "clock bold")
+                            saw_clock = true
+                        end
+                    end
+                end
+                truthy(saw_pct, "battery % painted")
+                truthy(saw_clock, "clock painted")
+            end
+        end
+    end
+
+    -- OrbitOverlay uses Theme.statusCluster instead of plain "Wi-Fi ·" text.
+    reset()
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    clearLog()
+    local ov = openOverlay(ui, plugin)
+    local saw_wifi_icon, saw_pct, saw_clock = false, false, false
+    for _, e in ipairs(log) do
+        if e.kind == "text" then
+            truthy(not tostring(e[1]):find("Wi%-Fi"), "no plain Wi-Fi text: " .. tostring(e[1]))
+            if e[1] == "82%" then saw_pct = true end
+            if e[1] == "12:43" then saw_clock = true end
+        elseif e.kind == "icon" and tostring(e[1]):find("wifi%.svg", 1, false) then
+            saw_wifi_icon = true
+        end
+    end
+    truthy(saw_wifi_icon, "wifi icon painted")
+    truthy(saw_pct, "82% painted on overlay")
+    truthy(saw_clock, "12:43 painted on overlay")
+    ov:close()
+    eq(activeCopiedBBCount(), 0)
+end)
+
+test("OrbitList.Sheet: top-anchor & swipe symmetry vs bottom-anchor OrbitToc", function()
+    reset()
+    local ui = makeUI()
+    local top_s = OrbitList.Sheet:new{
+        ui = ui, title = "Top Sheet", anchor = "top", backdrop = true,
+        mode = "uniform", row_h = 48,
+        count_fn = function() return 3 end,
+        build_row_fn = function(_s, i, _inner) return Theme.text("Item " .. i, { s = 14 }) end,
+    }
+    UIManager:show(top_s)
+    eq(top_s.card_rect.x, 0)
+    eq(top_s.card_rect.y, 0)
+    eq(top_s.card_rect.w, 1072)
+    eq(top_s.card.bottom_only, true)
+    truthy(top_s.backdrop_bb ~= nil, "backdrop captured")
+    eq(activeCopiedBBCount(), 1)
+    top_s:paintTo(newBB(), 0, 0)
+    -- South swipe inside top sheet does NOT close it; north swipe DOES close it.
+    top_s:onSwipe(nil, { direction = "south", pos = { x = 300, y = 40 } })
+    truthy(UIManager:isWidgetShown(top_s), "south ignored on top sheet")
+    clearLog()
+    top_s:onSwipe(nil, { direction = "north", pos = { x = 300, y = 40 } })
+    truthy(not UIManager:isWidgetShown(top_s), "north closes top sheet")
+    eq(activeCopiedBBCount(), 0, "backdrop freed on close")
+    eq(last("dirty")[1], ui, "root dirtied on backdrop close")
+    eq(last("dirty")[3], nil, "full-screen dirty region on backdrop close")
+
+    -- Bottom-anchored OrbitToc still closes on south and ignores north.
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+    ui.toc:onShowToc()
+    local toc_s = OrbitToc.current(ui)
+    truthy(toc_s and UIManager:isWidgetShown(toc_s))
+    toc_s:paintTo(newBB(), 0, 0)
+    toc_s:onSwipe(nil, { direction = "north", pos = { x = toc_s.card_rect.x + 20, y = toc_s.card_rect.y + 20 } })
+    truthy(UIManager:isWidgetShown(toc_s), "north ignored on bottom sheet")
+    toc_s:onSwipe(nil, { direction = "south", pos = { x = toc_s.card_rect.x + 20, y = toc_s.card_rect.y + 20 } })
+    truthy(not UIManager:isWidgetShown(toc_s), "south closes bottom sheet")
+    eq(activeTextBoxCount(), 0)
+    eq(activeCopiedBBCount(), 0)
+end)
+
+test("OrbitSysMenu: top-hung geometry, scrim lifecycle, header search & BookOrbit handoff", function()
+    reset()
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+    ui.menu:onShowMenu()
+    local sm = OrbitSysMenu.current(ui)
+    truthy(sm and UIManager:isWidgetShown(sm))
+    eq(sm.card_rect.x, 0)
+    eq(sm.card_rect.y, 0)
+    eq(sm.card_rect.w, 1072)
+    eq(sm.card.bottom_only, true)
+    truthy(sm.backdrop_bb ~= nil, "scrim captured on open")
+    eq(bb_stats.copies, 1)
+    eq(activeCopiedBBCount(), 1)
+
+    -- Painting across Book / Device / System / submenu never re-captures backdrop_bb.
+    clearLog()
+    sm:paintTo(newBB(), 0, 0)
+    truthy(count("bb_blitfrom") >= 1, "scrim blitted")
+    sm:switchMenuTab(2); sm:paintTo(newBB(), 0, 0)
+    sm:switchMenuTab(3); sm:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(sm, "sys_tab", function(a) return a.tab.id == "typeset" end))
+    sm:paintTo(newBB(), 0, 0)
+    eq(bb_stats.copies, 1, "scrim captured only once across tab switches")
+    eq(activeCopiedBBCount(), 1)
+
+    -- onSetDimensions frees old scrim and captures exactly 1 replacement.
+    sm:onSetDimensions()
+    eq(bb_stats.copies, 2)
+    eq(bb_stats.copy_frees, 1)
+    eq(activeCopiedBBCount(), 1)
+
+    -- South does not close top-hung menu; north closes and frees scrim.
+    sm:onSwipe(nil, { direction = "south", pos = { x = 300, y = 40 } })
+    truthy(UIManager:isWidgetShown(sm), "south ignored")
+    sm:onSwipe(nil, { direction = "north", pos = { x = 300, y = 40 } })
+    truthy(not UIManager:isWidgetShown(sm), "north closes")
+    eq(activeCopiedBBCount(), 0, "scrim freed on close")
+
+    -- Header search button closes menu and launches full-text search input.
+    local search_opened = false
+    ui.search.onShowFulltextSearchInput = function() search_opened = true end
+    ui.menu:onShowMenu()
+    sm = OrbitSysMenu.current(ui)
+    sm:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(sm, "header_search"))
+    truthy(search_opened, "header search triggered")
+    eq(OrbitSysMenu.current(ui), nil)
+    eq(activeCopiedBBCount(), 0)
+
+    -- ← BookOrbit closes menu, frees scrim, and dirties full screen BEFORE bridge runs.
+    local checked_bridge = false
+    ui.bookorbit = {
+        ui = ui,
+        openBookOrbit = function()
+            assert(not UIManager:isWidgetShown(sm), "menu must be closed before BookOrbit runs")
+            assert(sm.backdrop_bb == nil, "backdrop_bb must be freed before BookOrbit runs")
+            assert(activeCopiedBBCount() == 0, "no leaked BlitBuffers before BookOrbit runs")
+            local d = last("dirty")
+            assert(d and d[1] == ui and d[3] == nil, "root dirtied full screen before BookOrbit runs")
+            checked_bridge = true
+        end,
+    }
+    ui.menu:onShowMenu()
+    sm = OrbitSysMenu.current(ui)
+    sm:paintTo(newBB(), 0, 0)
+    clearLog()
+    truthy(tapSheetHit(sm, "bo_dashboard"))
+    truthy(checked_bridge, "BookOrbit bridge verified clean state")
+    eq(activeTextBoxCount(), 0)
+    eq(activeCopiedBBCount(), 0)
+    eq(gsettings_writes, 0)
+end)
+
 -- ------------------------------------------------------------- lifecycle
 test("Lifecycle: close document tears everything down", function()
     reset()
@@ -3000,6 +3834,9 @@ test("Lifecycle: close document tears everything down", function()
     truthy(not UIManager:isWidgetShown(ov))
     plugin:onCloseWidget()
     eq(rawget(ui.config, "onShowConfigMenu"), nil)
+    for _, m in ipairs(MENU_METHODS) do eq(rawget(ui.menu, m), nil, "menu restored " .. m) end
+    eq(rawget(ui.devicelistener, "onShowFlDialog"), nil)
+    eq(rawget(ui.status, "openFileBrowser"), nil)
     eq(rawget(ui.highlight, "onShowHighlightMenu"), nil)
     eq(rawget(ui.dictionary, "showDict"), nil)
     eq(rawget(ui.wikipedia, "showDict"), nil)

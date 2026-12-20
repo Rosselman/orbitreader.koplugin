@@ -315,6 +315,15 @@ function Theme.fillTopRounded(bb, x, y, w, h, c, r)
     Theme.fillRect(bb, x, y + r, w, h - r, c)
 end
 
+--- Fills a shape whose bottom corners are rounded and top corners square.
+function Theme.fillBottomRounded(bb, x, y, w, h, c, r)
+    if w <= 0 or h <= 0 or not c then return end
+    r = math.min(r or 0, math.floor(w / 2), math.floor(h / 2))
+    if r <= 0 then return Theme.fillRect(bb, x, y, w, h, c) end
+    Theme.fillRect(bb, x, y, w, h - r, c)
+    Theme.fillRounded(bb, x, y + h - 2 * r, w, 2 * r, c, r)
+end
+
 --- Repaints the reader page under `region`, then whatever sits above it. Use
 --- this when a card shrinks, moves or closes, so the corners and the vacated
 --- area show the page again instead of stale pixels (uimanager.lua:1350-1395).
@@ -380,6 +389,7 @@ local RoundedBox = WidgetContainer:extend{
     align = "center", valign = "center",
     mask = nil,
     top_only = false,
+    bottom_only = false,
 }
 Theme.RoundedBox = RoundedBox
 
@@ -391,10 +401,12 @@ end
 
 function RoundedBox:getSize()
     local ph, pv, b = self:_pads()
+    local top_b = self.bottom_only and 0 or b
+    local bot_b = self.top_only and 0 or b
     local cs = self[1] and self[1]:getSize() or Geom:new{ w = 0, h = 0 }
     return Geom:new{
         w = self.width or (cs.w + 2 * (ph + b)),
-        h = self.height or (cs.h + 2 * (pv + b)),
+        h = self.height or (cs.h + 2 * pv + top_b + bot_b),
     }
 end
 
@@ -403,6 +415,8 @@ function RoundedBox:paintTo(bb, x, y)
     self.dimen = Geom:new{ x = x, y = y, w = s.w, h = s.h }
     local r = self.radius or 0
     local ph, pv, b = self:_pads()
+    local top_b = self.bottom_only and 0 or b
+    local bot_b = self.top_only and 0 or b
     if self.mask then Theme.fillRect(bb, x, y, s.w, s.h, self.mask) end
     if self.top_only then
         -- A sheet docked to the bottom edge: only the top corners are
@@ -414,6 +428,15 @@ function RoundedBox:paintTo(bb, x, y)
         else
             Theme.fillTopRounded(bb, x, y, s.w, s.h, self.bg, r)
         end
+    elseif self.bottom_only then
+        -- Sheet docked to y = 0: square top corners, rounded bottom corners,
+        -- left + right + bottom border, and no top border line across y = 0.
+        if b > 0 and self.border_col then
+            Theme.fillBottomRounded(bb, x, y, s.w, s.h, self.border_col, r)
+            Theme.fillBottomRounded(bb, x + b, y, s.w - 2 * b, s.h - b, self.bg, math.max(0, r - b))
+        else
+            Theme.fillBottomRounded(bb, x, y, s.w, s.h, self.bg, r)
+        end
     else
         if self.bg then Theme.fillRounded(bb, x, y, s.w, s.h, self.bg, r) end
         if b > 0 and self.border_col then
@@ -423,8 +446,8 @@ function RoundedBox:paintTo(bb, x, y)
     local child = self[1]
     if not child then return end
     local cs = child:getSize()
-    local ix, iy = x + b + ph, y + b + pv
-    local iw, ih = s.w - 2 * (b + ph), s.h - 2 * (b + pv)
+    local ix, iy = x + b + ph, y + top_b + pv
+    local iw, ih = s.w - 2 * (b + ph), s.h - top_b - bot_b - 2 * pv
     local cx, cy = ix, iy
     if self.align == "center" then
         cx = ix + math.floor((iw - cs.w) / 2)
@@ -909,6 +932,129 @@ end
 --- A track widget. o: w, h (px), frac, palette, ticks, knob, marker, bar_h, mask.
 function Theme.track(o)
     return Track:new{ width = o.w, height = o.h, opts = o }
+end
+
+-- ---------------------------------------------------------- status cluster
+local function safeCall(fn, default)
+    local ok, res = pcall(fn)
+    if ok and res ~= nil then return res end
+    return default
+end
+
+--- Horizontal BookOrbit battery icon: rounded body, right terminal nub,
+--- proportional inner fill bar, and crisp charging tick.
+local BatteryIcon = Widget:extend{
+    capacity = 0,
+    charging = false,
+    fg = nil,
+    charging_col = nil,
+}
+Theme.BatteryIcon = BatteryIcon
+
+function BatteryIcon:getSize()
+    return Geom:new{ w = px(21) + px(2), h = px(11) }
+end
+
+function BatteryIcon:paintTo(bb, x, y)
+    local bw, bh = px(21), px(11)
+    local nw, nh = px(2), px(4.5)
+    local b = math.max(1, px(1.5))
+    local r = px(2.5)
+    local inner_pad = math.max(1, px(1.5))
+    self.dimen = Geom:new{ x = x, y = y, w = bw + nw, h = bh }
+    local outline_col = self.fg or INK.black
+    Theme.strokeRounded(bb, x, y, bw, bh, b, outline_col, r)
+    Theme.fillRect(bb, x + bw, y + math.floor((bh - nh) / 2), nw, nh, outline_col)
+    local cap = clamp(tonumber(self.capacity) or 0, 0, 100)
+    local max_fw = math.max(1, bw - 2 * b - 2 * inner_pad)
+    local fh = math.max(1, bh - 2 * b - 2 * inner_pad)
+    local fill_w = cap > 0 and math.max(1, math.floor(max_fw * cap / 100 + 0.5)) or 0
+    if fill_w > 0 then
+        local fill_col = self.charging and (self.charging_col or outline_col) or outline_col
+        Theme.fillRounded(bb, x + b + inner_pad, y + b + inner_pad, fill_w, fh, fill_col, math.min(px(1), math.floor(fh / 2)))
+        if self.charging and fill_w >= px(6) then
+            Theme.fillRect(bb, x + b + inner_pad + math.floor(fill_w / 2), y + b + inner_pad + 1,
+                math.max(1, Theme.hair()), math.max(1, fh - 2), INK.white)
+        end
+    end
+end
+
+--- BookOrbit-matched header status cluster: Wi-Fi icon, horizontal battery
+--- bar + regular muted %, and bold primary-ink clock (no middle dots).
+--- opts: palette, style, show_wifi, show_battery, clock, max_w.
+function Theme.statusCluster(_ui, opts)
+    opts = opts or {}
+    local p = opts.palette or Theme.palette(opts.style)
+
+    local has_wifi = opts.show_wifi ~= false and safeCall(function() return Device:hasWifiToggle() end, false)
+    local wifi_on = false
+    if has_wifi then
+        wifi_on = safeCall(function()
+            local nm = require("ui/network/manager")
+            return nm:isWifiOn() == true and (type(nm.isConnected) ~= "function" or nm:isConnected() == true)
+        end, false)
+    end
+
+    local has_bat = opts.show_battery ~= false
+        and ((type(Device.hasBattery) ~= "function") or safeCall(function() return Device:hasBattery() end, true))
+    local bat_cap, charging = nil, false
+    if has_bat then
+        local powerd = safeCall(function() return Device:getPowerDevice() end, nil)
+        if powerd then
+            local raw_cap = safeCall(function() return powerd:getCapacity() end, nil)
+            if type(raw_cap) == "number" then
+                bat_cap = math.floor(clamp(raw_cap, 0, 100) + 0.5)
+            end
+            charging = safeCall(function() return powerd:isCharging() end, false) == true
+        end
+    end
+
+    local clock_str = opts.clock
+    if not clock_str then
+        local twelve = G_reader_settings ~= nil and G_reader_settings:isTrue("twelve_hour_clock") == true
+        local ok_dt, dt = pcall(require, "datetime")
+        if ok_dt and type(dt) == "table" and type(dt.secondsToHour) == "function" then
+            local ok_c, formatted = pcall(dt.secondsToHour, os.time(), twelve)
+            if ok_c and type(formatted) == "string" and formatted ~= "" then
+                clock_str = formatted
+            end
+        end
+        if not clock_str then
+            clock_str = os.date(twelve and "%I:%M" or "%H:%M"):gsub("^0(%d:)", "%1")
+        end
+    end
+
+    local function buildCluster(include_wifi, include_bat)
+        local t = { align = "center" }
+        local function push(w)
+            if #t > 0 then table.insert(t, HorizontalSpan:new{ width = px(7) }) end
+            table.insert(t, w)
+        end
+        if include_wifi and has_wifi then
+            push(Theme.icon(wifi_on and "orbit.wifi" or "orbit.wifi-off", px(15), { dim = not wifi_on }))
+        end
+        if include_bat and bat_cap ~= nil then
+            push(HorizontalGroup:new{
+                align = "center",
+                BatteryIcon:new{ capacity = bat_cap, charging = charging, fg = p.fg, charging_col = p.accent },
+                HorizontalSpan:new{ width = px(4) },
+                Theme.text(tostring(bat_cap) .. "%", { s = 12, col = p.muted }),
+            })
+        end
+        push(Theme.text(clock_str, { s = 12, b = true, col = p.fg }))
+        return HorizontalGroup:new(t)
+    end
+
+    local grp = buildCluster(true, true)
+    if opts.max_w and grp:getSize().w > opts.max_w and has_wifi then
+        if grp.free then grp:free() end
+        grp = buildCluster(false, true)
+    end
+    if opts.max_w and grp:getSize().w > opts.max_w and bat_cap ~= nil then
+        if grp.free then grp:free() end
+        grp = buildCluster(false, false)
+    end
+    return grp
 end
 
 return Theme

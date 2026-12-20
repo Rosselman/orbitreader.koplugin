@@ -14,6 +14,9 @@ orbitreader: a reader-only BookOrbit-style chrome for KOReader.
   * table of contents sheet (orbit_toc) on ui.toc
   * bookmarks & annotations sheet (orbit_bookmarks) on ui.bookmark
   * full-text search sheet & floating match steppers (orbit_search) on ui.search
+  * frontlight & warmth card (orbit_frontlight) on ui.devicelistener
+  * 3-tab BookOrbit client & system menu (orbit_sysmenu) on unified ui.menu hook
+  * dedicated BookOrbit client mode (onHome + ui.status.openFileBrowser)
 
 See ARCHITECTURE.md for the audited contracts behind each choice.
 ]]
@@ -68,6 +71,9 @@ local DEFAULTS = {
     search_sheet = true,      -- replace full-text search results & match steppers
     bookmarks_filter = "all", -- all | highlight | note | bookmark
     bookmarks_sort = "book",  -- book | recent
+    sys_menu = true,          -- replace ReaderMenu / TouchMenu with OrbitSysMenu
+    frontlight_card = true,   -- replace FrontLightWidget via ui.devicelistener
+    client_mode = true,       -- route Home / FileManager requests to BookOrbit
     ui_scale = 1.05,          -- BookOrbit interface size step
 }
 
@@ -212,6 +218,50 @@ function Bridge.openThisBook(ui)
     end)
 end
 
+local function showToast(text)
+    local ok, Notification = pcall(require, "ui/widget/notification")
+    if ok and type(Notification) == "table" and Notification.new then
+        UIManager:show(Notification:new{ text = text })
+    else
+        notice(text)
+    end
+end
+
+function Bridge.syncBook(ui, on_done)
+    deferred(function()
+        if not (ui and ui.document) then return end
+        local bo = Bridge.instance(ui)
+        if not bo then
+            notice(_("BookOrbit is not installed or not enabled."))
+            return
+        end
+        local logged_in = true
+        if type(bo.isLoggedIn) == "function" then
+            local ok, res = pcall(bo.isLoggedIn, bo)
+            logged_in = ok and res == true
+        end
+        if not logged_in and type(bo.openSignIn) == "function" then
+            callMethod(bo, "openSignIn", function() Bridge.syncBook(ui, on_done) end)
+            return
+        end
+        local function cb(err)
+            if err then
+                local msg = tostring(err)
+                if type(bo.syncErrorLabel) == "function" then
+                    local ok, lbl = pcall(bo.syncErrorLabel, bo, err)
+                    if ok and type(lbl) == "string" and lbl ~= "" then msg = lbl end
+                end
+                showToast(msg)
+            else
+                showToast(_("Synced with BookOrbit"))
+            end
+            if on_done then pcall(on_done, err) end
+        end
+        if callMethod(bo, "onBookOrbitSyncBook", { quiet = true, on_done = cb }) == "ok" then return end
+        fireEvent(ui, "BookOrbitSyncBook")
+    end)
+end
+
 -- -------------------------------------------------------------- the plugin
 local OrbitReader = WidgetContainer:extend{
     name = "orbitreader",
@@ -237,6 +287,7 @@ function OrbitReader:init()
     -- ReaderConfig and the footer exist already (core modules are registered
     -- before plugins, readerui.lua:153-464).
     self:applyConfigSheetHook()
+    self:applyMenuHook()
 end
 
 -- ---------------------------------------------------------------- settings
@@ -269,23 +320,34 @@ function OrbitReader:onReaderReady()
     self:applyTocHook()
     self:applyBookmarksHook()
     self:applySearchHook()
+    self:applyFrontlightHook()
+    self:applyMenuHook()
+    self:applyStatusHook()
+end
+
+function OrbitReader:closeAllSurfaces(except)
+    if except ~= "overlay" then self:closeOverlay() end
+    local list = {
+        { "configsheet", "orbit_configsheet" },
+        { "highlight", "orbit_highlight" },
+        { "dict", "orbit_dict" },
+        { "toc", "orbit_toc" },
+        { "bookmarks", "orbit_bookmarks" },
+        { "search", "orbit_search" },
+        { "frontlight", "orbit_frontlight" },
+        { "sysmenu", "orbit_sysmenu" },
+    }
+    for _i, entry in ipairs(list) do
+        if except ~= entry[1] then
+            local mod = loadModule(entry[2])
+            if mod and mod.close then pcall(mod.close, self.ui) end
+        end
+    end
 end
 
 function OrbitReader:onSetDimensions()
     if not self.active then return end
-    self:closeOverlay()
-    local Sheet = loadModule("orbit_configsheet")
-    if Sheet then pcall(Sheet.close, self.ui) end
-    local Hl = loadModule("orbit_highlight")
-    if Hl and Hl.close then pcall(Hl.close, self.ui) end
-    local Dict = loadModule("orbit_dict")
-    if Dict and Dict.close then pcall(Dict.close, self.ui) end
-    local Toc = loadModule("orbit_toc")
-    if Toc and Toc.close then pcall(Toc.close, self.ui) end
-    local Bm = loadModule("orbit_bookmarks")
-    if Bm and Bm.close then pcall(Bm.close, self.ui) end
-    local Search = loadModule("orbit_search")
-    if Search and Search.close then pcall(Search.close, self.ui) end
+    self:closeAllSurfaces()
     UIManager:nextTick(function()
         if self.active then self:applyTapZone() end
     end)
@@ -304,26 +366,16 @@ OrbitReader.onPosUpdate = OrbitReader.onPageUpdate
 
 function OrbitReader:onCloseDocument()
     if not self.active then return end
-    self:closeOverlay()
     self:clearOrigin()
-    local Sheet = loadModule("orbit_configsheet")
-    if Sheet and Sheet.close then pcall(Sheet.close, self.ui) end
-    local Hl = loadModule("orbit_highlight")
-    if Hl and Hl.close then pcall(Hl.close, self.ui) end
-    local Dict = loadModule("orbit_dict")
-    if Dict and Dict.close then pcall(Dict.close, self.ui) end
-    local Toc = loadModule("orbit_toc")
-    if Toc and Toc.close then pcall(Toc.close, self.ui) end
-    local Bm = loadModule("orbit_bookmarks")
-    if Bm and Bm.close then pcall(Bm.close, self.ui) end
-    local Search = loadModule("orbit_search")
-    if Search and Search.close then pcall(Search.close, self.ui) end
+    self:closeAllSurfaces()
 end
 
 function OrbitReader:onCloseWidget()
     if not self.active then return end
-    self:closeOverlay()
+    self:closeAllSurfaces()
     self:removeConfigSheetHook()
+    self:removeMenuHook()
+    self:removeStatusHook()
     local Footer = loadModule("orbit_footer")
     if Footer and Footer.disable then pcall(Footer.disable, self.ui) end
     local Hl = loadModule("orbit_highlight")
@@ -336,6 +388,8 @@ function OrbitReader:onCloseWidget()
     if Bm and Bm.disable then pcall(Bm.disable, self.ui) end
     local Search = loadModule("orbit_search")
     if Search and Search.disable then pcall(Search.disable, self.ui) end
+    local Fl = loadModule("orbit_frontlight")
+    if Fl and Fl.disable then pcall(Fl.disable, self.ui) end
     self.active = false
 end
 
@@ -596,25 +650,6 @@ function OrbitReader:installConfigSheetHook(cfg)
     hook.stock = function(...) return stockShow(cfg, ...) end
     cfg.onShowConfigMenu = hook.show
     cfg.onCloseConfigMenu = hook.close
-
-    -- Flag ReaderMenu's own ShowConfigMenu so it gets the stock dialog.
-    local menu = ui.menu
-    if menu then
-        hook.menu = menu
-        for _i, name in ipairs({ "onTapShowMenu", "onSwipeShowMenu" }) do
-            local prev = rawget(menu, name)
-            local shadow = function(this, ...)
-                local fn = prev or getmetatable(this)[name]
-                plugin._menu_opening = true
-                local res = { pcall(fn, this, ...) }
-                plugin._menu_opening = false
-                if not res[1] then error(res[2], 0) end
-                return unpack(res, 2)
-            end
-            hook[name] = { prev = prev, shadow = shadow }
-            menu[name] = shadow
-        end
-    end
     self._config_hook = hook
 end
 
@@ -628,14 +663,224 @@ function OrbitReader:removeConfigSheetHook()
     -- Only unwind our own shadows; if someone wrapped on top of us, leave it.
     if rawget(cfg, "onShowConfigMenu") == hook.show then cfg.onShowConfigMenu = hook.prev_show end
     if rawget(cfg, "onCloseConfigMenu") == hook.close then cfg.onCloseConfigMenu = hook.prev_close end
+end
+
+-- --------------------------------------------------- unified ui.menu hook
+local MENU_METHODS = { "onTapShowMenu", "onSwipeShowMenu", "onPressMenu", "onShowMenu", "onCloseReaderMenu", "onRebuildMenu" }
+
+function OrbitReader:applyMenuHook()
+    local menu = self.ui and self.ui.menu
+    if not menu then return end
+    local want_sys = self.active and self:getSetting("sys_menu") and loadModule("orbit_sysmenu") ~= nil
+    local want_cfg = self.active and self:getSetting("config_sheet") and self.ui.config ~= nil and loadModule("orbit_configsheet") ~= nil
+    if want_sys or want_cfg then
+        self:installMenuHook(menu)
+    else
+        self:removeMenuHook()
+    end
+end
+
+function OrbitReader:installMenuHook(menu)
+    if self._menu_hook then return end
+    local ok, ReaderMenu = pcall(require, "apps/reader/modules/readermenu")
+    local cls = ok and type(ReaderMenu) == "table" and ReaderMenu or nil
+    local ui, plugin = self.ui, self
+    local hook = { menu = menu, prev = {}, shadows = {} }
+    for _i, name in ipairs(MENU_METHODS) do
+        hook.prev[name] = rawget(menu, name)
+    end
+    local function stock(name, this, ...)
+        local fn = hook.prev[name] or (cls and cls[name]) or getmetatable(this)[name]
+        if type(fn) == "function" then return fn(this, ...) end
+    end
+    hook.stock = stock
+
+    local function sysMenuWant()
+        return plugin.active and plugin:getSetting("sys_menu") and loadModule("orbit_sysmenu") ~= nil
+    end
+    local function withMenuFlag(name, this, ...)
+        plugin._menu_opening = true
+        local res = { pcall(stock, name, this, ...) }
+        plugin._menu_opening = false
+        if not res[1] then error(res[2], 0) end
+        return unpack(res, 2)
+    end
+    local function openSysMenu(tab_index_or_state)
+        local SysMenu = loadModule("orbit_sysmenu")
+        if not SysMenu then return false end
+        local ok2, sm = pcall(SysMenu.open, ui, plugin, tab_index_or_state)
+        if ok2 and sm then return true end
+        if not ok2 then logger.warn("orbitreader: sysmenu failed, using stock:", sm) end
+        return false
+    end
+
+    hook.shadows.onSwipeShowMenu = function(this, ges)
+        if this.activation_menu == "tap" or (ges and ges.direction ~= "south") then
+            return false
+        end
+        if sysMenuWant() and not plugin._stock_menu_bypass then
+            if openSysMenu() then
+                ui:handleEvent(Event:new("HandledAsSwipe"))
+                return true
+            end
+        end
+        return withMenuFlag("onSwipeShowMenu", this, ges)
+    end
+
+    hook.shadows.onTapShowMenu = function(this, ges)
+        if ges and this.activation_menu == "swipe" then
+            return false
+        end
+        if sysMenuWant() and not plugin._stock_menu_bypass then
+            if openSysMenu() then return true end
+        end
+        return withMenuFlag("onTapShowMenu", this, ges)
+    end
+
+    hook.shadows.onPressMenu = function(this, ...)
+        if sysMenuWant() and not plugin._stock_menu_bypass then
+            if openSysMenu() then return true end
+        end
+        return withMenuFlag("onPressMenu", this, ...)
+    end
+
+    hook.shadows.onShowMenu = function(this, tab_index, do_not_show)
+        if do_not_show or plugin._stock_menu_bypass or not sysMenuWant() then
+            return stock("onShowMenu", this, tab_index, do_not_show)
+        end
+        if ui.keyselection and ui.keyselection.stopHighlightIndicator then
+            pcall(ui.keyselection.stopHighlightIndicator, ui.keyselection, true)
+        end
+        if openSysMenu() then return true end
+        return stock("onShowMenu", this, tab_index, do_not_show)
+    end
+
+    hook.shadows.onCloseReaderMenu = function(this, ...)
+        local SysMenu = loadModule("orbit_sysmenu")
+        if SysMenu and SysMenu.close then pcall(SysMenu.close, ui) end
+        return stock("onCloseReaderMenu", this, ...)
+    end
+
+    hook.shadows.onRebuildMenu = function(this, ...)
+        local SysMenu = loadModule("orbit_sysmenu")
+        local sm = SysMenu and SysMenu.current and SysMenu.current(ui)
+        if sm then
+            local state = sm.getState and sm:getState() or nil
+            SysMenu.close(ui)
+            local res = stock("onRebuildMenu", this, ...)
+            UIManager:nextTick(function()
+                if plugin.active and plugin:getSetting("sys_menu") then
+                    openSysMenu(state)
+                end
+            end)
+            return res
+        end
+        return stock("onRebuildMenu", this, ...)
+    end
+
+    for _i, name in ipairs(MENU_METHODS) do
+        menu[name] = hook.shadows[name]
+    end
+    self._menu_hook = hook
+end
+
+function OrbitReader:removeMenuHook()
+    local hook = self._menu_hook
+    if not hook then return end
+    self._menu_hook = nil
+    local SysMenu = loadModule("orbit_sysmenu")
+    if SysMenu and SysMenu.close then pcall(SysMenu.close, self.ui) end
     local menu = hook.menu
-    if menu then
-        for _i, name in ipairs({ "onTapShowMenu", "onSwipeShowMenu" }) do
-            local h = hook[name]
-            if h and rawget(menu, name) == h.shadow then menu[name] = h.prev end
+    for _i, name in ipairs(MENU_METHODS) do
+        if rawget(menu, name) == hook.shadows[name] then
+            menu[name] = hook.prev[name]
         end
     end
     self._menu_opening = false
+    self._stock_menu_bypass = false
+end
+
+--- Opens KOReader's stock TouchMenu (paired with stock ConfigDialog when
+--- show_bottom_menu is on) regardless of sys_menu.
+function OrbitReader:openStockMenu(tab_index)
+    local ui = self.ui
+    if not (ui and ui.menu) then return end
+    self:closeAllSurfaces()
+    self._menu_opening = true
+    self._stock_menu_bypass = true
+    local ok, err = pcall(function()
+        if Device:isTouchDevice() and (G_reader_settings == nil or G_reader_settings:nilOrTrue("show_bottom_menu")) then
+            ui:handleEvent(Event:new("ShowConfigMenu"))
+        end
+        if self._menu_hook then
+            self._menu_hook.stock("onShowMenu", ui.menu, tab_index)
+        else
+            ui.menu:onShowMenu(tab_index)
+        end
+    end)
+    self._menu_opening = false
+    self._stock_menu_bypass = false
+    if not ok then logger.warn("orbitreader: openStockMenu failed:", err) end
+end
+
+-- ------------------------------------------- client mode & FileManager escape
+function OrbitReader:openFileBrowserEscape()
+    self:closeAllSurfaces()
+    local bo = Bridge.instance(self.ui)
+    if bo then bo.skip_return_home_once = true end
+    self._allow_filemanager_once = true
+    self.ui:handleEvent(Event:new("Home"))
+end
+
+function OrbitReader:onHome()
+    if not (self.active and self:getSetting("client_mode") and self.ui and self.ui.document) then
+        return false
+    end
+    local bo = Bridge.instance(self.ui)
+    if not bo then return false end
+    if bo.skip_return_home_once or self._allow_filemanager_once then
+        self._allow_filemanager_once = nil
+        return false
+    end
+    -- Stacked widgets suspend repaints before unwinding Home (uimanager.lua:166-195).
+    if UIManager.setSuspendRepaints then UIManager:setSuspendRepaints(false) end
+    self:closeAllSurfaces()
+    Theme.dirtyUnder(self.ui)
+    Bridge.openDashboard(self.ui)
+    return true
+end
+
+function OrbitReader:applyStatusHook()
+    local st = self.ui and self.ui.status
+    if not st then return end
+    if self.active and self:getSetting("client_mode") then
+        if self._status_hook then return end
+        local ui, plugin = self.ui, self
+        local prev = rawget(st, "openFileBrowser")
+        local shadow = function(this, ...)
+            local bo = Bridge.instance(ui)
+            if plugin.active and plugin:getSetting("client_mode") and bo
+                and not bo.skip_return_home_once and not plugin._allow_filemanager_once then
+                Bridge.openDashboard(ui)
+                return true
+            end
+            local fn = prev or getmetatable(this).openFileBrowser
+            if type(fn) == "function" then return fn(this, ...) end
+        end
+        st.openFileBrowser = shadow
+        self._status_hook = { st = st, prev = prev, shadow = shadow }
+    else
+        self:removeStatusHook()
+    end
+end
+
+function OrbitReader:removeStatusHook()
+    local h = self._status_hook
+    if not h then return end
+    self._status_hook = nil
+    if rawget(h.st, "openFileBrowser") == h.shadow then
+        h.st.openFileBrowser = h.prev
+    end
 end
 
 --- Opens KOReader's stock ConfigDialog regardless of our hook (the sheet's
@@ -712,6 +957,17 @@ function OrbitReader:applySearchHook()
         if not ok then logger.warn("orbitreader: search enable failed:", err) end
     else
         pcall(Search.disable, self.ui)
+    end
+end
+
+function OrbitReader:applyFrontlightHook()
+    local Fl = loadModule("orbit_frontlight")
+    if not (Fl and self.ui and self.ui.devicelistener) then return end
+    if self.active and self:getSetting("frontlight_card") then
+        local ok, err = pcall(Fl.enable, self.ui, self)
+        if not ok then logger.warn("orbitreader: frontlight enable failed:", err) end
+    else
+        pcall(Fl.disable, self.ui)
     end
 end
 
@@ -808,6 +1064,15 @@ function OrbitReader:addToMainMenu(menu_items)
             toggle("search_sheet", _("Full-text search sheet"),
                 _("Replaces KOReader's search results list and floating match steppers with BookOrbit-style surfaces while reusing KOReader's search engine and input dialog. Turn off to restore stock search UI."),
                 function() return plugin.ui.search ~= nil and loadModule("orbit_search") ~= nil end),
+            toggle("frontlight_card", _("Frontlight & warmth card"),
+                _("Replaces KOReader's frontlight dialog with a BookOrbit-style card with presets and Android-safe warmth stepping. Keep Stock… for native device dialogs."),
+                function() return plugin.ui.devicelistener ~= nil and Device:hasFrontlight() and loadModule("orbit_frontlight") ~= nil end),
+            toggle("sys_menu", _("System & reader menu sheet"),
+                _("Replaces KOReader's top menu with a 3-tab BookOrbit sheet (Book · Device · System). Turn off to restore the stock menu."),
+                function() return plugin.ui.menu ~= nil and loadModule("orbit_sysmenu") ~= nil end),
+            toggle("client_mode", _("Dedicated BookOrbit client mode"),
+                _("Routes Home and end-of-book File Browser requests back to BookOrbit when installed. Use KOReader File Browser in System to escape."),
+                function() return true end),
         },
     }
 end
@@ -819,22 +1084,21 @@ function OrbitReader:onSettingChanged(key)
         self:applyTapZone()
     elseif key == "card_style" or key == "ui_scale" then
         Theme.setUserScale(self:getSetting("ui_scale"))
-        self:closeOverlay()
-        local Sheet = loadModule("orbit_configsheet")
-        if Sheet then pcall(Sheet.close, self.ui) end
-        local Hl = loadModule("orbit_highlight")
-        if Hl and Hl.close then pcall(Hl.close, self.ui) end
-        local Dict = loadModule("orbit_dict")
-        if Dict and Dict.close then pcall(Dict.close, self.ui) end
-        local Toc = loadModule("orbit_toc")
-        if Toc and Toc.close then pcall(Toc.close, self.ui) end
-        local Bm = loadModule("orbit_bookmarks")
-        if Bm and Bm.close then pcall(Bm.close, self.ui) end
-        local Search = loadModule("orbit_search")
-        if Search and Search.close then pcall(Search.close, self.ui) end
+        self:closeAllSurfaces()
         if self:getSetting("custom_footer") then self:applyFooterHook() end
     elseif key == "config_sheet" then
         self:applyConfigSheetHook()
+        self:applyMenuHook()
+    elseif key == "sys_menu" then
+        if not self:getSetting("sys_menu") then
+            local SysMenu = loadModule("orbit_sysmenu")
+            if SysMenu and SysMenu.close then pcall(SysMenu.close, self.ui) end
+        end
+        self:applyMenuHook()
+    elseif key == "frontlight_card" then
+        self:applyFrontlightHook()
+    elseif key == "client_mode" then
+        self:applyStatusHook()
     elseif key == "custom_footer" then
         self:applyFooterHook()
     elseif key == "highlight_menu" then

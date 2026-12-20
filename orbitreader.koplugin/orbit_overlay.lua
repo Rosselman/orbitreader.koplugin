@@ -170,9 +170,11 @@ function OrbitOverlay:build()
 end
 
 local function row(items)
-    local g = HorizontalGroup:new{ align = "center" }
-    for _i, w in ipairs(items) do table.insert(g, w) end
-    return g
+    local t = { align = "center" }
+    for _i, w in ipairs(items) do
+        if w then table.insert(t, w) end
+    end
+    return HorizontalGroup:new(t)
 end
 
 function OrbitOverlay:buildTop(st, inner, gap)
@@ -191,19 +193,11 @@ function OrbitOverlay:buildTop(st, inner, gap)
     local left_group = row(left)
     local left_w = left_group:getSize().w
 
-    local function status(parts)
-        return Theme.text(table.concat(parts, "  ·  "), { s = 12, col = p.muted })
-    end
-    local parts = {}
-    if st.has_wifi then table.insert(parts, st.wifi_on and _("Wi-Fi") or _("Wi-Fi off")) end
-    if st.battery then table.insert(parts, (st.charging and "+" or "") .. tostring(st.battery) .. "%") end
-    table.insert(parts, st.clock)
-    local status_w = status(parts)
-    while #parts > 1 and left_w + gap + status_w:getSize().w > inner do
-        table.remove(parts, 1)
-        status_w:free()
-        status_w = status(parts)
-    end
+    local avail_status_w = st.bookorbit and math.max(px(40), inner - left_w - gap) or nil
+    local status_w = Theme.statusCluster(self.ui, {
+        palette = p,
+        max_w = avail_status_w,
+    })
     local primary
     if st.bookorbit then
         local spacer = math.max(0, inner - left_w - status_w:getSize().w)
@@ -498,7 +492,9 @@ function OrbitOverlay:onAction(action, pos)
         self.bridge.openThisBook(ui)
     elseif kind == "light" then
         self:closeAnd(function()
-            if Device.showLightDialog then
+            if ui.devicelistener then
+                ui:handleEvent(Event:new("ShowFlDialog"))
+            elseif Device.showLightDialog then
                 Device:showLightDialog()
             else
                 ui:handleEvent(Event:new("ShowFlDialog"))
@@ -546,8 +542,7 @@ function OrbitOverlay:onAction(action, pos)
         end)
     elseif kind == "menu" then
         self:closeAnd(function()
-            -- onTapShowMenu declines when activation is swipe-only.
-            if not ui.menu:onTapShowMenu() then ui.menu:onShowMenu() end
+            if ui.menu then ui.menu:onShowMenu() end
         end)
     end
 end
@@ -570,7 +565,22 @@ function OrbitOverlay:onOrbitTap(_args, ges)
 end
 
 function OrbitOverlay:onOrbitDoubleTap() return true end
-function OrbitOverlay:onOrbitHold() return true end
+function OrbitOverlay:onOrbitHold(_args, ges)
+    local pos = ges and ges.pos
+    if pos and self:inCards(pos) then
+        local hit = Theme.findHit(self.hits, pos)
+        if hit and hit.action and hit.action.kind == "menu" then
+            self:closeAnd(function()
+                if self.plugin and self.plugin.openStockMenu then
+                    self.plugin:openStockMenu()
+                elseif self.ui.menu then
+                    self.ui.menu:onShowMenu()
+                end
+            end)
+        end
+    end
+    return true
+end
 function OrbitOverlay:onOrbitHoldRelease() return true end
 
 function OrbitOverlay:onOrbitSwipe(_args, ges)

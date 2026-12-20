@@ -61,6 +61,28 @@ local function rectsEqual(a, b)
     return a.x == b.x and a.y == b.y and a.w == b.w and a.h == b.h
 end
 
+OrbitList.SCRIM = 0.62
+
+function OrbitList.captureBackdrop(w, h)
+    local sbb = Screen and Screen.bb
+    if not (sbb and type(sbb.copy) == "function") then return nil end
+    local ok, copy = pcall(sbb.copy, sbb)
+    if not (ok and copy) then return nil end
+    if type(copy.lightenRect) == "function" then
+        pcall(copy.lightenRect, copy, 0, 0, w or copy:getWidth(), h or copy:getHeight(), OrbitList.SCRIM)
+    end
+    return copy
+end
+
+function OrbitList.freeBackdrop(owner)
+    if owner and owner.backdrop_bb then
+        if type(owner.backdrop_bb.free) == "function" then
+            pcall(owner.backdrop_bb.free, owner.backdrop_bb)
+        end
+        owner.backdrop_bb = nil
+    end
+end
+
 -- Fixed-size top-left container so multi-page sheets keep a constant outer height.
 local TopBox = WidgetContainer:extend{ width = 0, height = 0 }
 
@@ -318,6 +340,9 @@ local Sheet = InputContainer:extend{
     palette = nil,
     title = "",
     mode = "uniform", -- "uniform" | "packed"
+    anchor = "bottom", -- "bottom" | "top"
+    backdrop = false,
+    backdrop_bb = nil,
     row_h = nil,
     row_gap = nil,
     page_idx = 1,
@@ -334,6 +359,9 @@ function Sheet:init()
     local sw, sh = Screen:getWidth(), Screen:getHeight()
     self.dimen = Geom:new{ x = 0, y = 0, w = sw, h = sh }
     self.hits = {}
+    if self.backdrop then
+        self.backdrop_bb = OrbitList.captureBackdrop(sw, sh)
+    end
 
     self.ges_events = {
         Tap = { GestureRange:new{ ges = "tap", range = self.dimen } },
@@ -361,22 +389,28 @@ function Sheet:computeLayout()
     local p = self.palette
     local m = Theme.margin()
     local pad, pad_v = p.pad, px(14)
-    local border = p.card_border
+    local is_top = self.anchor == "top"
+    local border = is_top and Theme.firm() or p.card_border
+    local border_col = is_top and ((p.style == "soft") and Theme.INK.g8 or Theme.INK.black) or p.card_border_col
     local wide = Theme.metrics().LW >= 700
-    local card_w, sx, bottom_gap, top_only
+    local card_w, sx, edge_gap, top_only, bottom_only
     if wide then
         card_w = math.min(px(560), sw - 2 * m)
         sx = math.floor((sw - card_w) / 2)
-        bottom_gap = px(24)
+        edge_gap = px(24)
         top_only = false
+        bottom_only = false
     else
-        card_w, sx, bottom_gap, top_only = sw, 0, 0, true
+        card_w, sx, edge_gap = sw, 0, 0
+        top_only = not is_top
+        bottom_only = is_top
     end
     local inner = card_w - 2 * (pad + border)
     local max_h = math.floor(sh * 0.85)
     return {
-        sw = sw, sh = sh, card_w = card_w, sx = sx, bottom_gap = bottom_gap,
-        top_only = top_only, pad = pad, pad_v = pad_v, border = border,
+        sw = sw, sh = sh, card_w = card_w, sx = sx, edge_gap = edge_gap,
+        is_top = is_top, top_only = top_only, bottom_only = bottom_only,
+        pad = pad, pad_v = pad_v, border = border, border_col = border_col,
         inner = inner, max_h = max_h,
     }
 end
@@ -508,24 +542,28 @@ function Sheet:_mountCard(lay, content)
         radius = p.sheet_radius,
         bg = p.card_bg,
         border = lay.border,
-        border_col = p.card_border_col,
+        border_col = lay.border_col,
         padding_h = lay.pad,
         padding_v = lay.pad_v,
         align = "left",
         valign = "top",
         top_only = lay.top_only,
+        bottom_only = lay.bottom_only,
         content,
     }
     local ch = self.card:getSize().h
     if ch > lay.max_h then ch = lay.max_h end
     self.card.height = ch
-    local sy = lay.sh - ch - lay.bottom_gap
+    local sy = lay.is_top and lay.edge_gap or (lay.sh - ch - lay.edge_gap)
     self.card_rect = Geom:new{ x = lay.sx, y = sy, w = lay.card_w, h = ch }
 end
 
 function Sheet:paintTo(bb, x, y)
     x, y = x or 0, y or 0
     self.dimen = Geom:new{ x = x, y = y, w = Screen:getWidth(), h = Screen:getHeight() }
+    if self.backdrop_bb and bb.blitFrom then
+        bb:blitFrom(self.backdrop_bb, x, y, 0, 0, self.dimen.w, self.dimen.h)
+    end
     if self.card and self.card_rect then
         self.card:paintTo(bb, x + self.card_rect.x, y + self.card_rect.y)
     end
@@ -535,10 +573,24 @@ function Sheet:refresh(repack, reset_page)
     local prev_rect, new_rect = self:build(repack == true, reset_page == true)
     if rectsEqual(prev_rect, new_rect) then
         UIManager:setDirty(self, "partial", new_rect, Theme.dither())
+    elseif self.backdrop_bb then
+        local dirty_rect = prev_rect and prev_rect:combine(new_rect) or self.dimen
+        UIManager:setDirty(self, "ui", dirty_rect, Theme.dither())
     else
         local dirty_rect = prev_rect and prev_rect:combine(new_rect) or new_rect
         Theme.dirtyUnder(self.ui, dirty_rect)
     end
+end
+
+function Sheet:onSetDimensions()
+    self.dimen.w, self.dimen.h = Screen:getWidth(), Screen:getHeight()
+    if self.backdrop then
+        OrbitList.freeBackdrop(self)
+        self.backdrop_bb = OrbitList.captureBackdrop(self.dimen.w, self.dimen.h)
+    end
+    self:build(true, false)
+    UIManager:setDirty(self, "ui", self.dimen, Theme.dither())
+    return true
 end
 
 function Sheet:turn(delta)
@@ -593,9 +645,14 @@ function Sheet:onSwipe(_args, ges)
     elseif dir == "east" then
         self:turn(-1)
         return true
-    elseif dir == "south" and inside(self.card_rect, ges.pos) then
-        self:close()
-        return true
+    elseif inside(self.card_rect, ges and ges.pos) then
+        if self.anchor == "top" and dir == "north" then
+            self:close()
+            return true
+        elseif self.anchor ~= "top" and dir == "south" then
+            self:close()
+            return true
+        end
     end
     return true
 end
@@ -618,7 +675,8 @@ end
 function Sheet:close(silent)
     if self._closed then return end
     self._closed = true
-    local rect = self.card_rect and self.card_rect:copy() or nil
+    local had_backdrop = self.backdrop_bb ~= nil or self.backdrop == true
+    local rect = (not had_backdrop) and self.card_rect and self.card_rect:copy() or nil
     UIManager:close(self)
     if not silent and self.ui then
         Theme.dirtyUnder(self.ui, rect)
@@ -626,6 +684,7 @@ function Sheet:close(silent)
 end
 
 function Sheet:onCloseWidget()
+    OrbitList.freeBackdrop(self)
     self:freeCard()
     if self.on_close then self.on_close(self) end
 end
