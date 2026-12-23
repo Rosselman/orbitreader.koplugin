@@ -94,7 +94,6 @@ end
 -- ------------------------------------------------------------------- card
 local LightCard = InputContainer:extend{
     covers_fullscreen = false,
-    modal = true,
     ui = nil,
     plugin = nil,
     powerd = nil,

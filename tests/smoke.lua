@@ -382,15 +382,32 @@ local Device = {
     showLightDialog = function() rec("lightdialog") end,
 }
 
--- UIManager
-local UIManager = { _stack = {}, _queue = {}, _repaints_suspended = false }
+-- UIManager (enforces real modal _window_stack insertion rule from uimanager.lua:251-265)
+local UIManager = { _stack = {}, _queue = {}, _next_ticks = {}, _defer_next_tick = false, _repaints_suspended = false }
 function UIManager:setSuspendRepaints(b) self._repaints_suspended = b == true; rec("suspend_repaints", b == true) end
 function UIManager:suspend() rec("ui_suspend") end
 function UIManager:broadcastEvent(ev) rec("broadcast", ev.name) end
 function UIManager:show(w, ...)
-    table.insert(self._stack, w)
+    for i = #self._stack, 0, -1 do
+        local top = self._stack[i]
+        if top and top.toast then
+            if w.toast then
+                table.insert(self._stack, i + 1, w)
+                break
+            end
+        elseif w.modal or not top or not top.modal then
+            table.insert(self._stack, i + 1, w)
+            break
+        end
+    end
     rec("show", w)
     if w.onShow then w:onShow() end
+end
+function UIManager:getTopmostVisibleWidget()
+    for i = #self._stack, 1, -1 do
+        local w = self._stack[i]
+        if not w.invisible then return w end
+    end
 end
 function UIManager:close(w)
     for i = #self._stack, 1, -1 do
@@ -415,7 +432,18 @@ function UIManager:scheduleIn(t, fn) table.insert(self._queue, fn) end
 function UIManager:unschedule(fn)
     for i = #self._queue, 1, -1 do if self._queue[i] == fn then table.remove(self._queue, i) end end
 end
-function UIManager:nextTick(fn) fn() end
+function UIManager:nextTick(fn)
+    if self._defer_next_tick then
+        table.insert(self._next_ticks, fn)
+    else
+        fn()
+    end
+end
+function UIManager:runNextTicks()
+    local q = self._next_ticks
+    self._next_ticks = {}
+    for _, fn in ipairs(q) do fn() end
+end
 function UIManager:tickAfterNext(fn) fn() end
 function UIManager:sendEvent(ev) rec("sendEvent", ev.name) end
 function UIManager:runScheduled()
@@ -1672,7 +1700,8 @@ end
 
 local function reset()
     clearLog()
-    UIManager._stack, UIManager._queue = {}, {}
+    UIManager._stack, UIManager._queue, UIManager._next_ticks = {}, {}, {}
+    UIManager._defer_next_tick = false
     for k in pairs(settings_store) do settings_store[k] = nil end
     for k in pairs(paint_calls) do paint_calls[k] = nil end
     G_reader_settings.data = { night_mode = false }
@@ -4298,6 +4327,122 @@ test("OrbitSysMenu: top-hung geometry, scrim lifecycle, header search & BookOrbi
     truthy(checked_bridge, "BookOrbit bridge verified clean state")
     eq(activeTextBoxCount(), 0)
     eq(activeCopiedBBCount(), 0)
+    eq(gsettings_writes, 0)
+end)
+
+test("OrbitSysMenu: non-modal z-order (SortWidget), duplicate-tap guard, keep_menu_open & proxy", function()
+    reset()
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+
+    -- Verify OrbitSysMenu, OrbitList.Sheet, and OrbitFrontlight leave modal/always_on_top nil.
+    ui.menu:onShowMenu()
+    local sm = OrbitSysMenu.current(ui)
+    eq(sm.modal, nil, "OrbitSysMenu must not set modal = true")
+    eq(sm.always_on_top, nil, "OrbitSysMenu must not set always_on_top = true")
+
+    local test_sheet = OrbitList.Sheet:new{
+        ui = ui, title = "Non-modal", mode = "uniform", row_h = 48,
+        count_fn = function() return 1 end,
+        build_row_fn = function() return Theme.text("x", { s = 14 }) end,
+    }
+    eq(test_sheet.modal, nil, "OrbitList.Sheet must not set modal = true")
+    eq(test_sheet.always_on_top, nil, "OrbitList.Sheet must not set always_on_top = true")
+    test_sheet:freeCard()
+
+    ui:handleEvent(Event:new("ShowFlDialog"))
+    local fl = OrbitFrontlight.current(ui)
+    truthy(fl ~= nil)
+    eq(fl.modal, nil, "OrbitFrontlight must not set modal = true")
+    eq(fl.always_on_top, nil, "OrbitFrontlight must not set always_on_top = true")
+    OrbitFrontlight.close(ui)
+
+    -- Test realistic SortWidget (non-modal), dynamic text_func updateItems, and action without keep_menu_open.
+    local font_size = 14
+    local sort_spawns = 0
+    local skim_spawns = 0
+    local last_sort = nil
+    local last_skim = nil
+    local custom_items = {
+        {
+            text = "Arrange items in status bar",
+            keep_menu_open = true,
+            callback = function(shim)
+                sort_spawns = sort_spawns + 1
+                last_sort = { name = "SortWidget", modal = nil }
+                UIManager:show(last_sort)
+                shim._last_proxy = shim
+            end,
+        },
+        {
+            text_func = function() return "Item font: default, " .. tostring(font_size) end,
+            keep_menu_open = true,
+            callback = function(shim)
+                font_size = 18
+                shim:updateItems()
+            end,
+        },
+        {
+            text = "Skim document",
+            callback = function(shim)
+                assert(not UIManager:isWidgetShown(shim), "menu must close BEFORE non-keep_menu_open action")
+                skim_spawns = skim_spawns + 1
+                last_skim = { name = "SkimWidget", modal = nil }
+                UIManager:show(last_skim)
+            end,
+        },
+    }
+
+    ui.menu:onShowMenu()
+    sm = OrbitSysMenu.current(ui)
+    sm:switchMenuTab(3)
+    sm:pushSubmenu("Status bar", custom_items)
+    sm:paintTo(newBB(), 0, 0)
+
+    -- Enable deferred nextTick to simulate same-tick double taps.
+    UIManager._defer_next_tick = true
+    truthy(tapSheetHit(sm, "sys_tap", function(a) return a.item.text == "Arrange items in status bar" end))
+    eq(sort_spawns, 1, "SortWidget spawned once on first tap")
+    eq(UIManager:top(), last_sort, "non-modal SortWidget sits ABOVE OrbitSysMenu on _window_stack")
+    truthy(UIManager:isWidgetShown(sm), "keep_menu_open keeps OrbitSysMenu open beneath SortWidget")
+
+    -- Rapid/background taps while SortWidget is open AND same-tick lock active do NOT spawn duplicates.
+    tapSheetHit(sm, "sys_tap", function(a) return a.item.text == "Arrange items in status bar" end)
+    eq(sort_spawns, 1, "duplicate tap blocked by _dispatching_callback and _isTopWindow")
+    UIManager:runNextTicks()
+    tapSheetHit(sm, "sys_tap", function(a) return a.item.text == "Arrange items in status bar" end)
+    eq(sort_spawns, 1, "background tap while SortWidget is topmost still blocked")
+
+    -- Close SortWidget; OrbitSysMenu is top again and accepts taps.
+    UIManager:close(last_sort)
+    eq(UIManager:top(), sm)
+    UIManager._defer_next_tick = false
+
+    -- Dynamic text_func updated cleanly via proxy:updateItems().
+    sm:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(sm, "sys_tap", function(a) return a.item.text_func ~= nil end))
+    eq(font_size, 18)
+    clearLog()
+    sm:paintTo(newBB(), 0, 0)
+    truthy(count("text", function(e) return e[1] == "Item font: default, 18" end) == 1,
+        "updateItems refreshed dynamic text_func label")
+
+    -- Proxy close_callback() works.
+    sm:close_callback()
+    eq(OrbitSysMenu.current(ui), nil, "close_callback closed menu")
+
+    -- Action without keep_menu_open closes menu FIRST and leaves spawned widget on top.
+    ui.menu:onShowMenu()
+    sm = OrbitSysMenu.current(ui)
+    sm:switchMenuTab(3)
+    sm:pushSubmenu("Status bar", custom_items)
+    sm:paintTo(newBB(), 0, 0)
+    truthy(tapSheetHit(sm, "sys_tap", function(a) return a.item.text == "Skim document" end))
+    eq(skim_spawns, 1)
+    eq(OrbitSysMenu.current(ui), nil, "menu closed cleanly for non-keep_menu_open action")
+    eq(UIManager:top(), last_skim, "spawned non-modal SkimWidget sits on top")
+    UIManager:close(last_skim)
     eq(gsettings_writes, 0)
 end)
 

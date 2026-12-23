@@ -334,7 +334,6 @@ end
 -- ------------------------------------------------------------------- Sheet
 local Sheet = InputContainer:extend{
     covers_fullscreen = false,
-    modal = true,
     ui = nil,
     plugin = nil,
     palette = nil,

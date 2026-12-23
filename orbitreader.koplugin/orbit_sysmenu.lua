@@ -248,7 +248,6 @@ end
 -- ----------------------------------------------------------------- SysMenu
 local SysMenu = InputContainer:extend{
     covers_fullscreen = false,
-    modal = true,
     ui = nil,
     plugin = nil,
     palette = nil,
@@ -364,6 +363,22 @@ end
 
 function SysMenu:closeMenu()
     self:close()
+end
+
+function SysMenu:close_callback()
+    self:closeMenu()
+end
+
+function SysMenu:_isTopWindow()
+    if self._closed then return false end
+    if UIManager.getTopmostVisibleWidget then
+        local top = UIManager:getTopmostVisibleWidget()
+        return top == nil or top == self
+    elseif UIManager.top then
+        local top = UIManager:top()
+        return top == nil or top == self
+    end
+    return true
 end
 
 function SysMenu:backToUpperMenu(no_close)
@@ -992,6 +1007,7 @@ end
 
 -- --------------------------------------------------- TouchMenu tap & hold
 function SysMenu:_execSysTap(item)
+    if self._closed or self._dispatching_callback or not self:_isTopWindow() then return end
     if not isItemEnabled(item) then return end
     -- Priority 2: tap_input / tap_input_func.
     local tap_spec = (type(item.tap_input_func) == "function" and callFn(item.tap_input_func)) or item.tap_input
@@ -1009,19 +1025,29 @@ function SysMenu:_execSysTap(item)
     -- Priority 4: callback / callback_func.
     local cb = (type(item.callback_func) == "function" and callFn(item.callback_func)) or item.callback
     if type(cb) ~= "function" then return end
+    local checkable = isItemCheckable(item) or item.radio == true
+    local should_close_first = (not checkable) and (not item.keep_menu_open)
+    self._dispatching_callback = true
+    if should_close_first then
+        self:closeMenu()
+    end
     local ok, err = pcall(cb, self)
     if not ok then logger.warn("orbitreader: menu item callback failed:", err) end
+    if UIManager.nextTick then
+        UIManager:nextTick(function() self._dispatching_callback = nil end)
+    else
+        self._dispatching_callback = nil
+    end
     if self._closed then return end
-    if isItemCheckable(item) then
+    if checkable then
         if not item.check_callback_updates_menu and not item.check_callback_closes_menu then
             self:updateItems()
         end
-    elseif not item.keep_menu_open then
-        self:closeMenu()
     end
 end
 
 function SysMenu:_execSysHold(item)
+    if self._closed or self._dispatching_callback or not self:_isTopWindow() then return false end
     -- Disabled item: show help_text_func(self) or help_text, stay open.
     if not isItemEnabled(item) then
         local ht = (type(item.help_text_func) == "function" and callFn(item.help_text_func, self)) or item.help_text
@@ -1038,9 +1064,15 @@ function SysMenu:_execSysHold(item)
     -- Enabled Priority 2: hold_callback / hold_callback_func (2nd arg `item`!).
     local hcb = (type(item.hold_callback_func) == "function" and callFn(item.hold_callback_func)) or item.hold_callback
     if type(hcb) == "function" then
+        self._dispatching_callback = true
         if item.hold_keep_menu_open == false then self:closeMenu() end
         local ok, err = pcall(hcb, self, item)
         if not ok then logger.warn("orbitreader: menu hold_callback failed:", err) end
+        if UIManager.nextTick then
+            UIManager:nextTick(function() self._dispatching_callback = nil end)
+        else
+            self._dispatching_callback = nil
+        end
         return true
     end
     -- Enabled Priority 3: help_text_func(self) or help_text (nil = silent, e.g. ReaderFooter).
@@ -1066,6 +1098,7 @@ function SysMenu:turn(delta)
 end
 
 function SysMenu:onTap(_args, ges)
+    if self._closed or self._dispatching_callback or not self:_isTopWindow() then return true end
     local pos = ges and ges.pos
     if not pos then return true end
     if not inside(self.card_rect, pos) then
@@ -1119,6 +1152,7 @@ function SysMenu:onTap(_args, ges)
 end
 
 function SysMenu:onHold(_args, ges)
+    if self._closed or self._dispatching_callback or not self:_isTopWindow() then return false end
     local pos = ges and ges.pos
     if not (pos and inside(self.card_rect, pos)) then return false end
     local hit = Theme.findHit(self.hits, pos)
@@ -1131,6 +1165,7 @@ function SysMenu:onHold(_args, ges)
 end
 
 function SysMenu:onSwipe(_args, ges)
+    if self._closed or not self:_isTopWindow() then return true end
     local dir = ges and ges.direction
     if dir == "west" then self:turn(1); return true end
     if dir == "east" then self:turn(-1); return true end
