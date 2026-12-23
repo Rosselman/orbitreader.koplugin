@@ -2919,11 +2919,105 @@ test("Footer: Bottom, Top, and Dual (both) bar placement + dedup_bottom_status +
     -- Clean detach restores ReaderView.paintTo and all ReaderFooter slots.
     Footer.disable(ui)
     eq(rawget(view, "paintTo"), nil, "ReaderView.paintTo restored")
+    eq(rawget(view, "onReaderFooterVisibilityChange"), nil, "onReaderFooterVisibilityChange restored")
     eq(rawget(footer.progress_bar, "paintTo"), nil, "progress_bar.paintTo restored")
     eq(rawget(footer, "updateFooterText"), nil, "updateFooterText restored")
     eq(rawget(footer, "updateFooterContainer"), nil, "updateFooterContainer restored")
     eq(rawget(footer, "onTocReset"), nil, "onTocReset restored")
     eq(footer.text_container[1], footer.footer_text, "stock footer_text restored")
+    eq(gsettings_writes, 0)
+end)
+
+test("Footer: top-bar (x,y) offsets, thumbnail guard, render_mode=0, partial dirty rects & visibility hook", function()
+    reset()
+    local ReaderView = Widget:extend{}
+    function ReaderView:paintTo(bb, x, y)
+        rec("view_paint", x, y, self.footer_visible)
+    end
+    function ReaderView:onReaderFooterVisibilityChange()
+        rec("orig_vis_change")
+    end
+
+    local ui = makeUI()
+    ui.doc_props = { authors = "Ursula K. Le Guin", display_title = "Earthsea" }
+    local footer = makeFullFooter({
+        all_at_once = true,
+        page_progress = true,
+        battery = true,
+        time = true,
+    })
+    -- Simulate real KOReader where view.render_mode = 0 (DjVu/PDF color render mode).
+    local view = ReaderView:new{
+        footer = footer, footer_visible = true, dialog = ui,
+        render_mode = 0,
+        dimen = Geom:new{ x = 0, y = 0, w = 1072, h = 1448 },
+    }
+    ui.view = view
+    footer.view = view
+    footer.ui = ui
+
+    local plugin = newPlugin(ui)
+    plugin:setSetting("footer_position", "both")
+    plugin:setSetting("top_bar_divider", true)
+    plugin:onReaderReady()
+
+    -- 1. Normal full-size screen BB with view.render_mode == 0 DOES paint top bar at non-zero (x, y)!
+    local offset_rects = {}
+    local bb_full = newBB(1072, 1448)
+    function bb_full:paintRect(x, y, w, h, c) table.insert(offset_rects, { x = x, y = y, w = w, h = h, c = c }) end
+    view:paintTo(bb_full, 40, 80)
+    local tr = Footer.getLastTopRect(ui)
+    truthy(tr ~= nil, "top bar painted even when view.render_mode == 0")
+    eq(tr.x, 40, "top bar anchored at x = 40")
+    eq(tr.y, 80, "top bar anchored at y = 80")
+    truthy(offset_rects[1] and offset_rects[1].x == 40 and offset_rects[1].y == 80,
+        "background strip painted at (x, y) = (40, 80)")
+
+    -- 2. Off-screen thumbnail BB narrower than view.dimen.w skips painting the custom top strip.
+    local thumb_rects = {}
+    local bb_thumb = newBB(240, 320)
+    function bb_thumb:paintRect(x, y, w, h, c) table.insert(thumb_rects, { x = x, y = y, w = w, h = h, c = c }) end
+    clearLog()
+    view:paintTo(bb_thumb, 0, 0)
+    eq(#thumb_rects, 0, "thumbnail BB skipped top bar background & divider")
+    eq(count("text"), 0, "thumbnail BB skipped top bar text")
+
+    -- 3. Live updates (auto_refresh_time / onUpdateFooter) and visibility changes emit top-strip dirty rect.
+    local function sawTopDirty(expected_y, expected_h)
+        for _, e in ipairs(log) do
+            if e.kind == "dirty" and e[1] == ui and e[2] == "ui" and e[3] then
+                local r = e[3]
+                if r.x == 0 and r.y == expected_y and r.w == 1072 and r.h == expected_h then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    for _, mode in ipairs({ "top", "both" }) do
+        plugin:setSetting("footer_position", mode)
+        plugin:onSettingChanged("footer_position")
+        clearLog()
+        footer:onUpdateFooter(true)
+        truthy(sawTopDirty(0, tr.h), mode .. ": onUpdateFooter(true) marked top strip dirty")
+
+        clearLog()
+        view:onReaderFooterVisibilityChange()
+        eq(count("orig_vis_change"), 1, mode .. ": chained original onReaderFooterVisibilityChange")
+        truthy(sawTopDirty(0, tr.h), mode .. ": visibility change marked top strip dirty")
+    end
+
+    -- 4. Switching from "both" -> "bottom" marks old top strip dirty so removed strip clears cleanly.
+    clearLog()
+    plugin:setSetting("footer_position", "bottom")
+    plugin:onSettingChanged("footer_position")
+    truthy(sawTopDirty(0, tr.h), "both -> bottom dirtied old top strip")
+
+    -- 5. Clean detach restores view.onReaderFooterVisibilityChange and view.paintTo.
+    Footer.disable(ui)
+    eq(rawget(view, "paintTo"), nil, "ReaderView.paintTo restored")
+    eq(rawget(view, "onReaderFooterVisibilityChange"), nil, "ReaderView.onReaderFooterVisibilityChange restored")
     eq(gsettings_writes, 0)
 end)
 

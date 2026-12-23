@@ -662,16 +662,56 @@ local function topLeftText(footer, s)
     return ""
 end
 
+local function topBarHeight(footer)
+    local bar_h = math.max(px(24), (type(footer.height) == "number" and footer.height > 0) and footer.height or px(28))
+    local top_pad = math.max(0, tonumber(footer.bottom_padding) or 0)
+    return bar_h, top_pad, bar_h + top_pad
+end
+
+--- True when `ReaderView:paintTo` is drawing into an off-screen thumbnail or
+--- narrower sub-view buffer (e.g. readerthumbnail.lua:512).
+--- Note: we intentionally do NOT check `view.render_mode`, because in KOReader
+--- that field stores the DjVu/PDF color render mode (0 = color) and is non-nil
+--- on every normal screen render (readerview.lua:51, 972-973).
+local function isOffscreenTarget(view, bb)
+    if not bb then return true end
+    local bw = bb.getWidth and bb:getWidth()
+    local bh = bb.getHeight and bb:getHeight()
+    local vw = (view and view.dimen and view.dimen.w) or (Screen.getWidth and Screen:getWidth()) or 0
+    local vh = (view and view.dimen and view.dimen.h) or (Screen.getHeight and Screen:getHeight()) or 0
+    if bw and vw > 0 and bw < vw then return true end
+    if bh and vh > 0 and bh < vh then return true end
+    if Screen.bb and bb ~= Screen.bb and vw > 0 and Screen.getWidth and vw < Screen:getWidth() then
+        return true
+    end
+    return false
+end
+
+--- Marks the exact top strip rectangle dirty for partial E Ink refreshes.
+function OrbitFooter.markTopBarDirty(footer, s)
+    s = s or (footer and states[footer])
+    local view = (s and s.view) or (footer and footer.view) or (s and s.ui and s.ui.view)
+    if not view then return nil end
+    local d = view.dimen
+    local vx = (d and type(d.x) == "number") and d.x or 0
+    local vy = (d and type(d.y) == "number") and d.y or 0
+    local vw = (d and type(d.w) == "number" and d.w > 0) and d.w or Screen:getWidth()
+    local _bar_h, _top_pad, total_h = topBarHeight(footer)
+    local top_rect = Geom:new{ x = vx, y = vy, w = vw, h = total_h }
+    local target = view.dialog or view
+    UIManager:setDirty(target, "ui", top_rect)
+    return top_rect
+end
+
 --- Paints the BookOrbit top status bar (used when footer_position == "both").
 function OrbitFooter.paintTopBar(footer, s, bb, x, y)
     x, y = x or 0, y or 0
-    local sw = Screen:getWidth()
+    local view = (s and s.view) or footer.view or (s and s.ui and s.ui.view)
+    local sw = (view and view.dimen and view.dimen.w and view.dimen.w > 0) and view.dimen.w or Screen:getWidth()
     local st = footer.settings or {}
     local p = Theme.palette(setting(s, "card_style", nil))
     local face, font_size = resolveFace(footer)
-    local bar_h = math.max(px(24), (type(footer.height) == "number" and footer.height > 0) and footer.height or px(28))
-    local top_pad = math.max(0, tonumber(footer.bottom_padding) or 0)
-    local total_h = bar_h + top_pad
+    local bar_h, top_pad, total_h = topBarHeight(footer)
     local p_margin = Screen.scaleBySize and Screen:scaleBySize(st.progress_margin_width or 10) or (st.progress_margin_width or 10)
     local mx = st.disable_progress_bar and (footer.horizontal_margin or px(10)) or p_margin
     local inner_w = math.max(px(40), sw - 2 * mx)
@@ -730,10 +770,9 @@ end
 --- Paints the styled ReaderFooter itself at the top edge ("top" mode).
 local function paintFooterAtTop(footer, s, bb, x, y)
     x, y = x or 0, y or 0
-    local sw = Screen:getWidth()
-    local bar_h = math.max(px(24), (type(footer.height) == "number" and footer.height > 0) and footer.height or px(28))
-    local top_pad = math.max(0, tonumber(footer.bottom_padding) or 0)
-    local total_h = bar_h + top_pad
+    local view = (s and s.view) or footer.view or (s and s.ui and s.ui.view)
+    local sw = (view and view.dimen and view.dimen.w and view.dimen.w > 0) and view.dimen.w or Screen:getWidth()
+    local bar_h, top_pad, total_h = topBarHeight(footer)
     Theme.fillRect(bb, x, y, sw, total_h, INK.white)
     if setting(s, "top_bar_divider", false) == true then
         Theme.fillRect(bb, x, y + total_h - 1, sw, 1, INK.g2)
@@ -800,13 +839,20 @@ function OrbitFooter.applyView(footer)
     local view = s and (footer.view or (s.ui and s.ui.view))
     if not (s and view) then return end
     if s.view ~= view then
-        if s.view and rawget(s.view, "paintTo") == s.view_paint then
-            s.view.paintTo = s.prev_view_paint
+        if s.view then
+            if rawget(s.view, "paintTo") == s.view_paint then
+                s.view.paintTo = s.prev_view_paint
+            end
+            if rawget(s.view, "onReaderFooterVisibilityChange") == s.view_vis then
+                s.view.onReaderFooterVisibilityChange = s.prev_view_vis
+            end
         end
         s.view = view
         s.prev_view_paint = rawget(view, "paintTo")
+        s.prev_view_vis = rawget(view, "onReaderFooterVisibilityChange")
     end
     view.paintTo = s.view_paint
+    view.onReaderFooterVisibilityChange = s.view_vis
 end
 
 local function availableTextWidth(footer)
@@ -893,8 +939,13 @@ function OrbitFooter.repaint(footer)
     local s = states[footer]
     local pos = s and setting(s, "footer_position", "bottom") or "bottom"
     if pos == "top" or pos == "both" then
-        local target = (footer.view and footer.view.dialog) or Theme.rootWindow(footer.ui or (s and s.ui))
-        UIManager:setDirty(target, "ui")
+        OrbitFooter.markTopBarDirty(footer, s)
+        if pos == "both" then
+            local d = footer.footer_content and footer.footer_content.dimen
+            if d and footer.view and footer.view.footer_visible then
+                UIManager:setDirty(footer.view.dialog or Theme.rootWindow(footer.ui or (s and s.ui)), "ui", d)
+            end
+        end
     elseif not ok then
         local d = footer.footer_content and footer.footer_content.dimen
         if d and footer.view and footer.view.footer_visible then
@@ -910,16 +961,24 @@ function OrbitFooter.enable(ui, plugin)
     local s = states[footer]
     if s then
         s.plugin = plugin or s.plugin
+        local new_pos = setting(s, "footer_position", "bottom")
+        local pos_changed = s.last_pos ~= new_pos
+        s.last_pos = new_pos
         OrbitFooter.applyBar(footer)
         OrbitFooter.applyText(footer)
         OrbitFooter.applyView(footer)
+        if pos_changed then
+            OrbitFooter.markTopBarDirty(footer, s)
+            local d = footer.footer_content and footer.footer_content.dimen
+            UIManager:setDirty((footer.view and footer.view.dialog) or Theme.rootWindow(footer.ui or ui), "ui", d)
+        end
         OrbitFooter.repaint(footer)
         return true
     end
     local cls = classOf(footer)
     local view = footer.view or (ui and ui.view)
     local view_cls = view and classOf(view)
-    s = { ui = ui, plugin = plugin, painting_depth = 0 }
+    s = { ui = ui, plugin = plugin, painting_depth = 0, last_pos = setting({ plugin = plugin }, "footer_position", "bottom") }
     states[footer] = s
 
     s.paint = function(bar, bb, x, y)
@@ -934,7 +993,8 @@ function OrbitFooter.enable(ui, plugin)
     s.view_paint = function(this, bb, x, y)
         local orig = s.prev_view_paint or (view_cls and view_cls.paintTo)
         local pos = setting(s, "footer_position", "bottom")
-        local active = (this.footer_visible ~= false) and not (footer.settings and footer.settings.disabled)
+        local offscreen = isOffscreenTarget(this, bb)
+        local active = (not offscreen) and (this.footer_visible ~= false) and not (footer.settings and footer.settings.disabled)
         s.painting_depth = s.painting_depth + 1
         local ok, err
         if pos == "top" and active then
@@ -955,6 +1015,17 @@ function OrbitFooter.enable(ui, plugin)
         end
         s.painting_depth = s.painting_depth - 1
         if not ok then error(err, 0) end
+    end
+
+    s.view_vis = function(this, ...)
+        local orig = s.prev_view_vis or (view_cls and view_cls.onReaderFooterVisibilityChange)
+        local res
+        if orig then res = orig(this, ...) end
+        local pos = setting(s, "footer_position", "bottom")
+        if pos == "top" or pos == "both" then
+            OrbitFooter.markTopBarDirty(footer, s)
+        end
+        return res
     end
 
     s.prev_ufc = rawget(footer, "updateFooterContainer")
@@ -979,8 +1050,19 @@ function OrbitFooter.enable(ui, plugin)
         OrbitFooter.updateRow(this, s)
         if force_repaint then
             local pos = setting(s, "footer_position", "bottom")
-            if pos == "top" or pos == "both" then
-                UIManager:setDirty((this.view and this.view.dialog) or Theme.rootWindow(this.ui or ui), "ui")
+            if pos == "top" then
+                OrbitFooter.markTopBarDirty(this, s)
+            elseif pos == "both" then
+                OrbitFooter.markTopBarDirty(this, s)
+                if this.view and this.view.footer_visible and not full_repaint then
+                    if UIManager.widgetRepaint then
+                        pcall(UIManager.widgetRepaint, UIManager, this, 0, 0)
+                    end
+                    local d = this.footer_content and this.footer_content.dimen
+                    if d then
+                        UIManager:setDirty(this.view.dialog or Theme.rootWindow(this.ui or ui), "ui", d)
+                    end
+                end
             elseif this.view and this.view.footer_visible and not full_repaint then
                 if UIManager.widgetRepaint then
                     pcall(UIManager.widgetRepaint, UIManager, this, 0, 0)
@@ -1018,10 +1100,18 @@ function OrbitFooter.disable(ui)
     local s = footer and states[footer]
     if not s then return false end
     local had_top = setting(s, "footer_position", "bottom") ~= "bottom"
+    if had_top then
+        OrbitFooter.markTopBarDirty(footer, s)
+    end
     states[footer] = nil
     clearRowWidget(footer, s)
     if s.pb and rawget(s.pb, "paintTo") == s.paint then s.pb.paintTo = s.prev_pb_paint end
-    if s.view and rawget(s.view, "paintTo") == s.view_paint then s.view.paintTo = s.prev_view_paint end
+    if s.view then
+        if rawget(s.view, "paintTo") == s.view_paint then s.view.paintTo = s.prev_view_paint end
+        if rawget(s.view, "onReaderFooterVisibilityChange") == s.view_vis then
+            s.view.onReaderFooterVisibilityChange = s.prev_view_vis
+        end
+    end
     if rawget(footer, "updateFooterContainer") == s.ufc then footer.updateFooterContainer = s.prev_ufc end
     if rawget(footer, "updateFooterText") == s.uft then footer.updateFooterText = s.prev_uft end
     if rawget(footer, "onTocReset") == s.toc then footer.onTocReset = s.prev_toc end
@@ -1030,9 +1120,6 @@ function OrbitFooter.disable(ui)
     end
     if footer.horizontal_group and footer.horizontal_group.resetLayout then
         footer.horizontal_group:resetLayout()
-    end
-    if had_top then
-        UIManager:setDirty((footer.view and footer.view.dialog) or Theme.rootWindow(footer.ui or ui), "ui")
     end
     OrbitFooter.repaint(footer)
     return true
