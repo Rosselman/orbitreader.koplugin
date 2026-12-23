@@ -17,10 +17,12 @@ if [[ -z "$META_VERSION" ]]; then
 fi
 
 if [[ -n "${GITHUB_REF_NAME:-}" ]]; then
-    TAG_VERSION="${GITHUB_REF_NAME#v}"
-    if [[ "$META_VERSION" != "$TAG_VERSION" ]]; then
-        echo "ERROR: _meta.lua version ($META_VERSION) does not match tag version ($TAG_VERSION)" >&2
-        exit 1
+    if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]] || [[ -z "${GITHUB_REF_TYPE:-}" && "$GITHUB_REF_NAME" == v[0-9]* ]]; then
+        TAG_VERSION="${GITHUB_REF_NAME#v}"
+        if [[ "$META_VERSION" != "$TAG_VERSION" ]]; then
+            echo "ERROR: _meta.lua version ($META_VERSION) does not match tag version ($TAG_VERSION)" >&2
+            exit 1
+        fi
     fi
 fi
 
