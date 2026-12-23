@@ -74,6 +74,7 @@ local DEFAULTS = {
     top_progress_ticks = false,    -- show chapter ticks on top progress bar (book mode)
     dedup_bottom_status = true,    -- hide battery & clock on bottom bar when shown on top
     dedup_bottom_progress = true,  -- hide bottom progress bar when shown on dual top bar
+    hide_bars_on_hud = true,       -- suppress passive top/bottom status bars while center HUD is open
     highlight_menu = true,    -- replace text-selection & highlight popups
     dict_sheet = true,        -- replace dictionary & Wikipedia popups
     toc_sheet = true,         -- replace Table of Contents with BookOrbit sheet
@@ -1146,6 +1147,9 @@ function OrbitReader:addToMainMenu(menu_items)
                                 and plugin:getSetting("footer_position") == "both"
                                 and plugin:getSetting("top_progress_bar") ~= "off"
                         end),
+                    toggle("hide_bars_on_hud", _("Hide status bars while reader HUD is open"),
+                        _("Temporarily hides the passive top and bottom reading status bars while the center-tap reader HUD is open, without changing footer height or re-paginating."),
+                        function() return plugin:getSetting("custom_footer") == true end),
                 },
             },
             toggle("highlight_menu", _("Selection & highlight card"),
@@ -1201,7 +1205,8 @@ function OrbitReader:onSettingChanged(key)
     elseif key == "custom_footer" or key == "footer_item_icons" or key == "footer_position"
         or key == "top_bar_left" or key == "top_bar_right_status" or key == "top_bar_divider"
         or key == "top_progress_bar" or key == "top_progress_style" or key == "top_progress_ticks"
-        or key == "dedup_bottom_status" or key == "dedup_bottom_progress" then
+        or key == "dedup_bottom_status" or key == "dedup_bottom_progress"
+        or key == "hide_bars_on_hud" then
         self:applyFooterHook()
     elseif key == "highlight_menu" then
         self:applyHighlightHook()

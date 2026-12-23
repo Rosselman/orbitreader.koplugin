@@ -1750,10 +1750,10 @@ end
 print("orbitreader smoke suite")
 
 -- ---------------------------------------------------------------- meta & guard
-test("Meta: _meta.lua exposes name and v1.1.1 version", function()
+test("Meta: _meta.lua exposes name and v1.1.2 version", function()
     local meta = dofile("orbitreader.koplugin/_meta.lua")
     eq(meta.name, "orbitreader")
-    eq(meta.version, "1.1.1")
+    eq(meta.version, "1.1.2")
     truthy(type(meta.fullname) == "string" and meta.fullname ~= "")
     truthy(type(meta.description) == "string" and meta.description ~= "")
 end)
@@ -4575,27 +4575,176 @@ test("Theme.statusCluster & RoundedBox bottom_only + OrbitOverlay status cluster
         end
     end
 
-    -- OrbitOverlay uses Theme.statusCluster instead of plain "Wi-Fi ·" text.
+    -- OrbitOverlay uses Theme.statusCluster (no passive Wi-Fi glyph by default, no plain "Wi-Fi ·" text).
     reset()
     local ui = makeUI()
     local plugin = newPlugin(ui)
+    wifi_on = true
+    clearLog()
+    local cl_default = Theme.statusCluster(ui, { palette = Theme.palette() })
+    cl_default:paintTo(newBB(), 0, 0)
+    local cl_def_wifi, cl_def_pct, cl_def_clock = false, false, false
+    for _, e in ipairs(log) do
+        if e.kind == "icon" and tostring(e[1]):find("wifi", 1, true) then cl_def_wifi = true end
+        if e.kind == "text" and e[1] == "82%" then cl_def_pct = true end
+        if e.kind == "text" and e[1] == "12:43" then cl_def_clock = true end
+    end
+    eq(cl_def_wifi, false, "statusCluster omits passive Wi-Fi glyph by default")
+    truthy(cl_def_pct, "statusCluster keeps battery % by default")
+    truthy(cl_def_clock, "statusCluster keeps bold clock by default")
+
+    clearLog()
+    local cl_optin = Theme.statusCluster(ui, { palette = Theme.palette(), show_wifi = true })
+    cl_optin:paintTo(newBB(), 0, 0)
+    local cl_opt_wifi = false
+    for _, e in ipairs(log) do
+        if e.kind == "icon" and tostring(e[1]):find("wifi%.svg", 1, false) then cl_opt_wifi = true end
+    end
+    truthy(cl_opt_wifi, "statusCluster honors opts.show_wifi = true")
+
     clearLog()
     local ov = openOverlay(ui, plugin)
-    local saw_wifi_icon, saw_pct, saw_clock = false, false, false
+    local saw_pct, saw_clock, saw_scrubber_text = false, false, false
+    local header_wifi_count = 0
     for _, e in ipairs(log) do
         if e.kind == "text" then
-            truthy(not tostring(e[1]):find("Wi%-Fi"), "no plain Wi-Fi text: " .. tostring(e[1]))
             if e[1] == "82%" then saw_pct = true end
             if e[1] == "12:43" then saw_clock = true end
+            if tostring(e[1]):find("^p%. %d+ / %d+") then saw_scrubber_text = true end
         elseif e.kind == "icon" and tostring(e[1]):find("wifi%.svg", 1, false) then
-            saw_wifi_icon = true
+            header_wifi_count = header_wifi_count + 1
         end
     end
-    truthy(saw_wifi_icon, "wifi icon painted")
+    -- Only the quick-action Wi-Fi toggle pill icon renders (not a redundant header mini Wi-Fi glyph).
+    eq(header_wifi_count, 1, "only quick-action Wi-Fi toggle icon painted on overlay")
     truthy(saw_pct, "82% painted on overlay")
     truthy(saw_clock, "12:43 painted on overlay")
+    truthy(saw_scrubber_text, "HUD scrubber summary painted on overlay")
+    truthy(ov.track ~= nil, "HUD scrubber track intact")
     ov:close()
     eq(activeCopiedBBCount(), 0)
+end)
+
+test("HUD: passive status bars suppressed while center HUD is open (hide_bars_on_hud + abrupt stack removal)", function()
+    reset()
+    local ReaderView = Widget:extend{}
+    local orig_footer_paints = 0
+    function ReaderView:paintTo(bb, x, y)
+        if self.footer_visible then
+            orig_footer_paints = orig_footer_paints + 1
+            self.footer:paintTo(bb, x, y)
+        end
+    end
+
+    local ui = makeUI()
+    ui.doc_props = { authors = "Frank Herbert", display_title = "Dune" }
+    local footer = makeFullFooter({
+        all_at_once = true,
+        progress_bar_position = "above",
+        page_progress = true,
+        battery = true,
+        time = true,
+    })
+    footer.pageno = 87
+    footer.pages = 749
+    footer.percent_finished = 87 / 749
+    local h0 = footer:getHeight()
+    local view = ReaderView:new{
+        footer = footer, footer_visible = true, dialog = ui,
+        dimen = Geom:new{ x = 0, y = 0, w = 1072, h = 1448 },
+    }
+    ui.view = view
+    footer.view = view
+    footer.ui = ui
+
+    local plugin = newPlugin(ui)
+    plugin:setSetting("footer_position", "both")
+    plugin:setSetting("top_progress_bar", "book")
+    plugin:setSetting("hide_bars_on_hud", true)
+    plugin:onReaderReady()
+    local top_h = Footer.getTopBarHeight(ui)
+    truthy(top_h > 0, "top bar height > 0")
+
+    -- Baseline: passive top & bottom bars paint when HUD is closed.
+    local rects, rounded = {}, {}
+    local bb = newBB()
+    function bb:paintRect(x, y, w, h, c) table.insert(rects, { x = x, y = y, w = w, h = h, c = c }) end
+    function bb:paintRoundedRect(x, y, w, h, c, r) table.insert(rounded, { x = x, y = y, w = w, h = h, c = c, r = r }) end
+    orig_footer_paints = 0
+    view:paintTo(bb, 0, 0)
+    eq(orig_footer_paints, 1, "bottom footer painted when HUD closed")
+    truthy(#rounded > 0, "top progress pill painted when HUD closed")
+
+    -- Open center HUD: schedules both top and bottom dirty rects, suppresses both passive bars.
+    clearLog()
+    local ov = openOverlay(ui, plugin)
+    truthy(Footer.isSuppressedByOverlay(ui), "suppressed while HUD is on stack")
+    local saw_top_dirty, saw_bot_dirty = false, false
+    for _, e in ipairs(log) do
+        if e.kind == "dirty" and e[3] then
+            if e[3].y == 0 and e[3].h >= top_h then saw_top_dirty = true end
+            if e[3].y >= 1448 - h0 and e[3].h >= h0 then saw_bot_dirty = true end
+        end
+    end
+    truthy(saw_top_dirty, "HUD open dirtied top bar strip")
+    truthy(saw_bot_dirty, "HUD open dirtied bottom bar strip")
+    eq(footer:getHeight(), h0, "footer.height invariant while HUD is open")
+    truthy(ov.track ~= nil, "HUD keeps interactive scrubber")
+
+    rects, rounded, orig_footer_paints = {}, {}, 0
+    view:paintTo(bb, 0, 0)
+    eq(orig_footer_paints, 0, "bottom footer suppressed during ReaderView:paintTo")
+    eq(view.footer_visible, true, "view.footer_visible restored immediately after paintTo")
+    eq(#rounded, 0, "top progress pill skipped while HUD open")
+    local cleared_top, cleared_bot = false, false
+    for _, r in ipairs(rects) do
+        if r.c == BB.COLOR_WHITE and r.w == 1072 then
+            if r.y == 0 and r.h >= top_h then cleared_top = true end
+            if r.y == 1448 - h0 and r.h == h0 then cleared_bot = true end
+        end
+    end
+    truthy(cleared_top, "opaque white clear strip painted over top bar")
+    truthy(cleared_bot, "opaque white clear strip painted over bottom bar")
+
+    -- Turning hide_bars_on_hud = false restores passive bars even while HUD stays open.
+    plugin:setSetting("hide_bars_on_hud", false)
+    plugin:onSettingChanged("hide_bars_on_hud")
+    eq(Footer.isSuppressedByOverlay(ui), false, "hide_bars_on_hud = false disables suppression")
+    rects, rounded, orig_footer_paints = {}, {}, 0
+    view:paintTo(bb, 0, 0)
+    eq(orig_footer_paints, 1, "bottom footer visible when hide_bars_on_hud = false")
+    truthy(#rounded > 0, "top progress pill visible when hide_bars_on_hud = false")
+
+    -- Re-enable and simulate abrupt _stack removal WITHOUT calling onCloseWidget.
+    plugin:setSetting("hide_bars_on_hud", true)
+    plugin:onSettingChanged("hide_bars_on_hud")
+    truthy(Footer.isSuppressedByOverlay(ui), "suppressed again when hide_bars_on_hud = true")
+    for i = #UIManager._stack, 1, -1 do
+        if UIManager._stack[i] == ov then table.remove(UIManager._stack, i) end
+    end
+    eq(Footer.isSuppressedByOverlay(ui), false, "abrupt stack removal clears suppression immediately")
+    rects, rounded, orig_footer_paints = {}, {}, 0
+    view:paintTo(bb, 0, 0)
+    eq(orig_footer_paints, 1, "bottom footer restored after abrupt stack removal")
+    truthy(#rounded > 0, "top progress pill restored after abrupt stack removal")
+
+    -- Normal open -> close dirties both top & bottom strips cleanly.
+    plugin.overlay = nil
+    ov = openOverlay(ui, plugin)
+    truthy(Footer.isSuppressedByOverlay(ui), "re-opened HUD suppresses bars")
+    clearLog()
+    ov:close()
+    eq(Footer.isSuppressedByOverlay(ui), false, "closing HUD removes suppression")
+    saw_top_dirty, saw_bot_dirty = false, false
+    for _, e in ipairs(log) do
+        if e.kind == "dirty" and e[3] then
+            if e[3].y == 0 and e[3].h >= top_h then saw_top_dirty = true end
+            if e[3].y >= 1448 - h0 and e[3].h >= h0 then saw_bot_dirty = true end
+        end
+    end
+    truthy(saw_top_dirty, "HUD close dirtied top bar strip")
+    truthy(saw_bot_dirty, "HUD close dirtied bottom bar strip")
+    eq(gsettings_writes, 0)
 end)
 
 test("OrbitList.Sheet: top-anchor & swipe symmetry vs bottom-anchor OrbitToc", function()

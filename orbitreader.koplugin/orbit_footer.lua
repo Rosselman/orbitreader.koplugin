@@ -43,6 +43,22 @@ local OrbitFooter = {}
 
 -- Per-footer state, keyed weakly by the footer instance.
 local states = setmetatable({}, { __mode = "k" })
+local hud_overlays = setmetatable({}, { __mode = "k" }) -- ui -> weak set of active HUD overlays
+
+local function isWidgetOnStack(w)
+    if not w or w.closed then return false end
+    if UIManager.isWidgetShown then
+        local ok, shown = pcall(UIManager.isWidgetShown, UIManager, w)
+        if ok then return shown == true end
+    end
+    if type(UIManager._window_stack) == "table" then
+        for _, entry in ipairs(UIManager._window_stack) do
+            if entry and entry.widget == w then return true end
+        end
+        return false
+    end
+    return false
+end
 
 local function footerOf(ui)
     return ui and ui.view and ui.view.footer or nil
@@ -888,6 +904,89 @@ function OrbitFooter.markTopBarDirty(footer, s, min_h)
     return top_rect
 end
 
+--- Marks both active passive status bar strips (top and/or bottom) dirty in
+--- the same UI tick so opening/closing the center HUD cleanly clears or
+--- restores them without re-paginating.
+function OrbitFooter.markBarsDirty(ui)
+    local footer = footerOf(ui)
+    local s = footer and states[footer]
+    if not (footer and s) then return nil, nil end
+    local view = s.view or footer.view or (ui and ui.view)
+    if not view then return nil, nil end
+    local pos = setting(s, "footer_position", "bottom")
+    local top_rect, bot_rect = nil, nil
+    if pos == "top" or pos == "both" then
+        top_rect = OrbitFooter.markTopBarDirty(footer, s, s.last_top_h or 0)
+    end
+    if pos == "bottom" or pos == "both" then
+        local d = view.dimen
+        local vx = (d and type(d.x) == "number") and d.x or 0
+        local vy = (d and type(d.y) == "number") and d.y or 0
+        local vw = (d and type(d.w) == "number" and d.w > 0) and d.w or Screen:getWidth()
+        local vh = (d and type(d.h) == "number" and d.h > 0) and d.h or Screen:getHeight()
+        local fh = 0
+        if footer.getHeight then
+            local ok_h, h = pcall(footer.getHeight, footer)
+            if ok_h and type(h) == "number" and h > 0 then fh = h end
+        end
+        if fh <= 0 and type(footer.height) == "number" and footer.height > 0 then
+            fh = footer.height + (tonumber(footer.bottom_padding) or 0)
+        end
+        if fh > 0 then
+            bot_rect = Geom:new{ x = vx, y = vy + vh - fh, w = vw, h = fh }
+            UIManager:setDirty(view.dialog or view, "ui", bot_rect)
+        end
+    end
+    return top_rect, bot_rect
+end
+
+--- True when a registered center-tap reader HUD overlay is currently live on
+--- UIManager's window stack (pruning stale entries left by abrupt closes).
+function OrbitFooter.isSuppressedByOverlay(ui)
+    local set = ui and hud_overlays[ui]
+    if not set then return false end
+    local footer = footerOf(ui)
+    local s = footer and states[footer]
+    if s and setting(s, "hide_bars_on_hud", true) ~= true then
+        return false
+    end
+    local live = false
+    for w in pairs(set) do
+        if isWidgetOnStack(w) then
+            live = true
+        else
+            set[w] = nil
+        end
+    end
+    return live
+end
+
+function OrbitFooter.registerHudOverlay(ui, widget)
+    if not (ui and widget) then return false end
+    local set = hud_overlays[ui]
+    if not set then
+        set = setmetatable({}, { __mode = "k" })
+        hud_overlays[ui] = set
+    end
+    set[widget] = true
+    OrbitFooter.markBarsDirty(ui)
+    return true
+end
+
+function OrbitFooter.unregisterHudOverlay(ui, widget)
+    local set = ui and hud_overlays[ui]
+    if not set then return false end
+    if widget == nil then
+        if next(set) == nil then return false end
+        for w in pairs(set) do set[w] = nil end
+    else
+        if not set[widget] then return false end
+        set[widget] = nil
+    end
+    OrbitFooter.markBarsDirty(ui)
+    return true
+end
+
 --- Paints the BookOrbit top status bar (used when footer_position == "both").
 function OrbitFooter.paintTopBar(footer, s, bb, x, y)
     x, y = x or 0, y or 0
@@ -1260,21 +1359,28 @@ function OrbitFooter.enable(ui, plugin)
     local s = states[footer]
     if s then
         s.plugin = plugin or s.plugin
+        local prev_pos = s.last_pos
         local new_pos = setting(s, "footer_position", "bottom")
         local new_prog = setting(s, "top_progress_bar", "book")
         local new_style = setting(s, "top_progress_style", "pill")
+        local new_hide_hud = setting(s, "hide_bars_on_hud", true)
         local prev_h = s.last_top_h or 0
-        local changed = (s.last_pos ~= new_pos) or (s.last_top_prog ~= new_prog) or (s.last_top_style ~= new_style)
+        local changed = (prev_pos ~= new_pos) or (s.last_top_prog ~= new_prog)
+            or (s.last_top_style ~= new_style) or (s.last_hide_hud ~= new_hide_hud)
         s.last_pos = new_pos
         s.last_top_prog = new_prog
         s.last_top_style = new_style
+        s.last_hide_hud = new_hide_hud
         OrbitFooter.applyBar(footer)
         OrbitFooter.applyText(footer)
         OrbitFooter.applyView(footer)
         OrbitFooter.applyTypeset(footer)
+        OrbitFooter.syncTopMargin(footer, s)
         if changed then
-            OrbitFooter.markTopBarDirty(footer, s, prev_h)
-            OrbitFooter.syncTopMargin(footer, s)
+            if prev_pos ~= "bottom" or new_pos ~= "bottom" or prev_h > 0 then
+                OrbitFooter.markTopBarDirty(footer, s, prev_h)
+            end
+            OrbitFooter.markBarsDirty(footer.ui or ui)
             local d = footer.footer_content and footer.footer_content.dimen
             UIManager:setDirty((footer.view and footer.view.dialog) or Theme.rootWindow(footer.ui or ui), "ui", d)
         end
@@ -1291,6 +1397,7 @@ function OrbitFooter.enable(ui, plugin)
         last_pos = setting({ plugin = plugin }, "footer_position", "bottom"),
         last_top_prog = setting({ plugin = plugin }, "top_progress_bar", "book"),
         last_top_style = setting({ plugin = plugin }, "top_progress_style", "pill"),
+        last_hide_hud = setting({ plugin = plugin }, "hide_bars_on_hud", true),
         last_top_h = 0,
     }
     states[footer] = s
@@ -1309,9 +1416,42 @@ function OrbitFooter.enable(ui, plugin)
         local pos = setting(s, "footer_position", "bottom")
         local offscreen = isOffscreenTarget(this, bb)
         local active = (not offscreen) and (this.footer_visible ~= false) and not (footer.settings and footer.settings.disabled)
+        local suppressed = active and (setting(s, "hide_bars_on_hud", true) == true)
+            and OrbitFooter.isSuppressedByOverlay(s.ui or footer.ui)
         s.painting_depth = s.painting_depth + 1
         local ok, err
-        if pos == "top" and active then
+        if suppressed then
+            local prev_fv = this.footer_visible
+            this.footer_visible = false
+            ok, err = pcall(function() if orig then orig(this, bb, x, y) end end)
+            this.footer_visible = prev_fv
+            if ok and s.painting_depth == 1 then
+                local d = this.dimen
+                local vx, vy = x or 0, y or 0
+                local vw = (d and type(d.w) == "number" and d.w > 0) and d.w or Screen:getWidth()
+                local vh = (d and type(d.h) == "number" and d.h > 0) and d.h or Screen:getHeight()
+                if pos == "top" or pos == "both" then
+                    local _bar_h, _top_pad, total_h = topBarHeight(footer, s)
+                    local clear_top_h = math.max(total_h, s.last_top_h or 0)
+                    if clear_top_h > 0 then
+                        Theme.fillRect(bb, vx, vy, vw, clear_top_h, INK.white)
+                    end
+                end
+                if pos == "bottom" or pos == "both" then
+                    local fh = 0
+                    if footer.getHeight then
+                        local ok_h, h = pcall(footer.getHeight, footer)
+                        if ok_h and type(h) == "number" and h > 0 then fh = h end
+                    end
+                    if fh <= 0 and type(footer.height) == "number" and footer.height > 0 then
+                        fh = footer.height + (tonumber(footer.bottom_padding) or 0)
+                    end
+                    if fh > 0 then
+                        Theme.fillRect(bb, vx, vy + vh - fh, vw, fh, INK.white)
+                    end
+                end
+            end
+        elseif pos == "top" and active then
             local prev_fv = this.footer_visible
             this.footer_visible = false
             ok, err = pcall(function() if orig then orig(this, bb, x, y) end end)

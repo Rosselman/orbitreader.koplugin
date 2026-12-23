@@ -1185,14 +1185,16 @@ function StatusIcon:paintTo(bb, x, y)
     end
 end
 
---- BookOrbit-matched header status cluster: Wi-Fi icon, horizontal battery
---- bar + regular muted %, and bold primary-ink clock (no middle dots).
+--- BookOrbit-matched header status cluster: horizontal battery bar + regular
+--- muted %, and bold primary-ink clock (no middle dots). The passive Wi-Fi
+--- icon is omitted by default so it does not duplicate the HUD's Wi-Fi toggle;
+--- pass opts.show_wifi = true to opt back in.
 --- opts: palette, style, show_wifi, show_battery, clock, max_w.
 function Theme.statusCluster(_ui, opts)
     opts = opts or {}
     local p = opts.palette or Theme.palette(opts.style)
 
-    local has_wifi = opts.show_wifi ~= false and safeCall(function() return Device:hasWifiToggle() end, false)
+    local has_wifi = opts.show_wifi == true and safeCall(function() return Device:hasWifiToggle() end, false)
     local wifi_on = false
     if has_wifi then
         wifi_on = safeCall(function()

@@ -31,6 +31,12 @@ local _ = require("gettext")
 
 local Theme = require("orbit_theme")
 
+local function footerMod()
+    local ok, mod = pcall(require, "orbit_footer")
+    if ok and type(mod) == "table" then return mod end
+    return nil
+end
+
 local Screen = Device.screen
 local px = Theme.px
 
@@ -353,6 +359,10 @@ function OrbitOverlay:region()
 end
 
 function OrbitOverlay:onShow()
+    local Footer = footerMod()
+    if Footer and Footer.registerHudOverlay then
+        pcall(Footer.registerHudOverlay, self.ui, self)
+    end
     UIManager:setDirty(self, function()
         return "ui", self:region(), Theme.dither()
     end)
@@ -385,6 +395,10 @@ function OrbitOverlay:close()
     self.closed = true
     local region = self:region()
     UIManager:close(self)
+    local Footer = footerMod()
+    if Footer and Footer.unregisterHudOverlay then
+        pcall(Footer.unregisterHudOverlay, self.ui, self)
+    end
     Theme.dirtyUnder(self.ui, region)
     if self.on_close then pcall(self.on_close, self) end
 end
@@ -395,6 +409,10 @@ function OrbitOverlay:onClose()
 end
 
 function OrbitOverlay:onCloseWidget()
+    local Footer = footerMod()
+    if Footer and Footer.unregisterHudOverlay then
+        pcall(Footer.unregisterHudOverlay, self.ui, self)
+    end
     -- Closed by someone else (document close, plugin teardown).
     if not self.closed then
         self.closed = true
