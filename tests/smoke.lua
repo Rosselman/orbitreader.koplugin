@@ -1125,6 +1125,7 @@ local stubs = {
     ["ui/widget/scrollhtmlwidget"] = ScrollHtmlWidget, ["ui/widget/scrolltextwidget"] = ScrollTextWidget,
     ["ui/widget/dictquicklookup"] = DictQuickLookup,
     ["ui/widget/infomessage"] = Widget:extend{ init = function(self) rec("info", self.text) end },
+    ["ui/widget/confirmbox"] = Widget:extend{ init = function(self) rec("confirm", self.text) end },
     ["ui/widget/menu"] = Widget:extend{ init = function(self) rec("menu", self.item_table) end },
     ["ui/widget/configdialog"] = ConfigDialog,
     ["apps/reader/modules/readerconfig"] = ReaderConfig,
@@ -1750,10 +1751,10 @@ end
 print("orbitreader smoke suite")
 
 -- ---------------------------------------------------------------- meta & guard
-test("Meta: _meta.lua exposes name and v1.1.2 version", function()
+test("Meta: _meta.lua exposes name and v1.2.0 version", function()
     local meta = dofile("orbitreader.koplugin/_meta.lua")
     eq(meta.name, "orbitreader")
-    eq(meta.version, "1.1.2")
+    eq(meta.version, "1.2.0")
     truthy(type(meta.fullname) == "string" and meta.fullname ~= "")
     truthy(type(meta.description) == "string" and meta.description ~= "")
 end)
@@ -4978,6 +4979,319 @@ test("OrbitSysMenu: non-modal z-order (SortWidget), duplicate-tap guard, keep_me
     eq(UIManager:top(), last_skim, "spawned non-modal SkimWidget sits on top")
     UIManager:close(last_skim)
     eq(gsettings_writes, 0)
+end)
+
+-- --------------------------------------------------------------- OTA updater
+local OrbitUpdater = require("orbit_updater")
+
+-- Minimal lfs shim backed by POSIX filesystem for real on-disk temp-tree tests.
+local function makeTestLfs()
+    local function sq(p) return "'" .. tostring(p):gsub("'", "'\\''") .. "'" end
+    local function modeOf(path)
+        local p = io.popen("stat -c '%F' " .. sq(path) .. " 2>/dev/null")
+        if not p then return nil end
+        local line = p:read("*l")
+        p:close()
+        if not line then return nil end
+        if line == "directory" then return "directory" end
+        if line == "regular file" or line == "regular empty file" then return "file" end
+        if line == "symbolic link" then return "link" end
+        return line
+    end
+    return {
+        attributes = function(path, what)
+            local m = modeOf(path)
+            if not m then return nil end
+            if what == "mode" then return m end
+            if what == "size" then
+                local f = io.open(path, "rb")
+                if not f then return 0 end
+                local sz = f:seek("end") or 0
+                f:close()
+                return sz
+            end
+            return { mode = m }
+        end,
+        symlinkattributes = function(path, what)
+            local m = modeOf(path)
+            if not m then return nil end
+            if what == "mode" then return m end
+            return { mode = m }
+        end,
+        mkdir = function(path)
+            return os.execute("mkdir " .. sq(path) .. " 2>/dev/null") == 0
+        end,
+        rmdir = function(path)
+            return os.execute("rmdir " .. sq(path) .. " 2>/dev/null") == 0
+        end,
+        dir = function(path)
+            local entries = {}
+            local p = io.popen("ls -A1 " .. sq(path) .. " 2>/dev/null")
+            if p then
+                for line in p:lines() do table.insert(entries, line) end
+                p:close()
+            end
+            local idx = 0
+            return function()
+                idx = idx + 1
+                return entries[idx]
+            end
+        end,
+    }
+end
+
+local function makeJsonStub()
+    -- Minimal rapidjson stub for release JSON used by updater tests.
+    return {
+        null = {},
+        decode = function(raw)
+            local function strField(k)
+                local v = raw:match('"' .. k .. '"%s*:%s*"(.-)"')
+                return v and v:gsub("\\n", "\n"):gsub('\\"', '"') or nil
+            end
+            local assets = {}
+            for block in raw:gmatch('%{[^%{%}]*"name"%s*:[^%{%}]*%}') do
+                local n = block:match('"name"%s*:%s*"(.-)"')
+                local u = block:match('"browser_download_url"%s*:%s*"(.-)"')
+                if n and u then table.insert(assets, { name = n, browser_download_url = u }) end
+            end
+            if not raw:match("^%s*{") or not raw:match("}%s*$") then
+                error("malformed json")
+            end
+            return {
+                tag_name = strField("tag_name"),
+                body = strField("body"),
+                draft = raw:match('"draft"%s*:%s*true') ~= nil,
+                prerelease = raw:match('"prerelease"%s*:%s*true') ~= nil,
+                assets = assets,
+            }
+        end,
+    }
+end
+
+local function writeTextFile(path, content)
+    local f = assert(io.open(path, "wb"))
+    f:write(content)
+    f:close()
+end
+
+local function readTextFile(path)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local s = f:read("*a")
+    f:close()
+    return s
+end
+
+test("Updater: SemVer compareVersions handles v prefixes, multi-digit, and prereleases", function()
+    eq(OrbitUpdater.compareVersions("1.1.1", "1.1.2"), -1)
+    eq(OrbitUpdater.compareVersions("1.1.2", "1.2.0"), -1)
+    eq(OrbitUpdater.compareVersions("1.10.0", "1.2.0"), 1)
+    eq(OrbitUpdater.compareVersions("v1.2.0", "1.2.0"), 0)
+    eq(OrbitUpdater.compareVersions("V2.0.0", "1.99.99"), 1)
+    eq(OrbitUpdater.compareVersions("1.2.0-rc.1", "1.2.0"), -1)
+    eq(OrbitUpdater.compareVersions("1.2.0", "1.2.0-rc.1"), 1)
+    eq(OrbitUpdater.compareVersions("1.2.0-alpha.1", "1.2.0-beta.1"), -1)
+    eq(OrbitUpdater.compareVersions("1.2.0-rc.2", "1.2.0-rc.10"), -1)
+    eq(OrbitUpdater.compareVersions("not-a-ver", "1.2.0"), nil)
+end)
+
+test("Updater: 302 cross-host redirect drops Accept header, preserves User-Agent, and handles HTTP 403", function()
+    reset()
+    local seen = {}
+    OrbitUpdater._http_get = function(url, headers)
+        table.insert(seen, { url = url, accept = headers["Accept"], ua = headers["User-Agent"] })
+        if url:find("github%.com/release%.zip") then
+            return 302, "", { Location = "https://objects.githubusercontent.com/blob/orbitreader.koplugin.zip" }, "Found"
+        end
+        return 200, "ZIPBYTES", {}, "OK"
+    end
+    local code, body = OrbitUpdater.httpsGet(
+        "https://github.com/release.zip",
+        { ["Accept"] = "application/vnd.github+json", ["User-Agent"] = "orbitreader.koplugin/1.1.2" },
+        5)
+    eq(code, 200)
+    eq(body, "ZIPBYTES")
+    eq(#seen, 2, "followed 302 redirect")
+    eq(seen[1].accept, "application/vnd.github+json")
+    eq(seen[2].accept, nil, "dropped Accept header on cross-host redirect")
+    eq(seen[2].ua, "orbitreader.koplugin/1.1.2", "preserved User-Agent on cross-host redirect")
+
+    -- HTTP 403 rate limit surfaces InfoMessage cleanly without raising.
+    OrbitUpdater._http_get = function() return 403, "rate limit", {}, "Forbidden" end
+    clearLog()
+    local res, err = OrbitUpdater.checkForUpdates({ interactive = true, local_ver = "1.1.2" })
+    eq(res, nil)
+    truthy(tostring(err):lower():find("rate limit", 1, true) ~= nil, "rate limit error reported")
+    OrbitUpdater._http_get = nil
+end)
+
+test("Updater: SHA-256 mismatch aborts cleanly; valid digest extracts, swaps atomically, cleans up & asks restart; zip-slip rejected & rollback works", function()
+    reset()
+    local orig_rj = package.loaded["rapidjson"]
+    package.loaded["rapidjson"] = makeJsonStub()
+    local orig_ask = UIManager.askForRestart
+    local restart_msg = nil
+    UIManager.askForRestart = function(_self, msg) restart_msg = msg end
+
+    local tmp_root = "/tmp/orbitreader_ota_test_" .. tostring(math.random(100000, 999999))
+    local plugins_dir = tmp_root .. "/plugins"
+    local live_dir = plugins_dir .. "/orbitreader.koplugin"
+    os.execute("rm -rf '" .. tmp_root .. "' && mkdir -p '" .. live_dir .. "'")
+    writeTextFile(live_dir .. "/_meta.lua", 'return { name = "orbitreader", version = "1.1.2" }\n')
+    writeTextFile(live_dir .. "/main.lua", "-- old main\n")
+
+    local lfs_stub = makeTestLfs()
+    OrbitUpdater._lfs = lfs_stub
+    OrbitUpdater._plugin_dir_override = live_dir
+
+    local good_sha = string.rep("a", 64)
+    local bad_sha = string.rep("b", 64)
+    local release_json = string.format(
+        '{"tag_name":"v1.2.0","draft":false,"prerelease":false,"body":"## Release\\nAdded OTA updater.","assets":[{"name":"orbitreader.koplugin.zip","browser_download_url":"https://github.com/Rosselman/orbitreader.koplugin/releases/download/v1.2.0/orbitreader.koplugin.zip"},{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/Rosselman/orbitreader.koplugin/releases/download/v1.2.0/SHA256SUMS.txt"}]}')
+
+    local function installFakeArchiver(entries)
+        OrbitUpdater._archiver_factory = function()
+            return {
+                Reader = {
+                    new = function()
+                        local arc = { err = nil }
+                        function arc:open(_path) return true end
+                        function arc:iterate()
+                            local i = 0
+                            return function()
+                                i = i + 1
+                                return entries[i]
+                            end
+                        end
+                        function arc:extractToPath(ep, dest)
+                            for _, e in ipairs(entries) do
+                                if e.path == ep then
+                                    writeTextFile(dest, e.content or "")
+                                    return true
+                                end
+                            end
+                            return false
+                        end
+                        function arc:close() end
+                        return arc
+                    end,
+                },
+            }
+        end
+    end
+
+    -- 1. Bad SHA-256 aborts without modifying live install or leaving temp zip.
+    OrbitUpdater._http_get = function(url)
+        if url:find("releases/latest", 1, true) then return 200, release_json, {}, "OK" end
+        if url:find("SHA256SUMS%.txt", 1, false) then return 200, good_sha .. "  orbitreader.koplugin.zip\n", {}, "OK" end
+        return 200, "FAKEZIP", {}, "OK"
+    end
+    OrbitUpdater._sha256_fn = function() return bad_sha end
+    installFakeArchiver({
+        { path = "orbitreader.koplugin/_meta.lua", content = 'return { name = "orbitreader", version = "1.2.0" }\n' },
+        { path = "orbitreader.koplugin/main.lua", content = "-- new main\n" },
+    })
+
+    local ok_bad, err_bad = OrbitUpdater.checkForUpdates({ interactive = true, auto_confirm = true })
+    eq(ok_bad, nil)
+    truthy(tostring(err_bad):lower():find("checksum mismatch", 1, true) ~= nil, "mismatch error")
+    truthy(readTextFile(live_dir .. "/_meta.lua"):find("1.1.2", 1, true) ~= nil, "live _meta.lua untouched")
+    eq(readTextFile(plugins_dir .. "/.orbitreader_update.zip"), nil, "temp zip deleted on mismatch")
+
+    -- 2. Zip-slip entry (`../evil.lua`) rejected before touching live install.
+    OrbitUpdater._sha256_fn = function() return good_sha end
+    installFakeArchiver({
+        { path = "../evil.lua", content = "pwn" },
+        { path = "orbitreader.koplugin/_meta.lua", content = 'return { name = "orbitreader", version = "1.2.0" }\n' },
+        { path = "orbitreader.koplugin/main.lua", content = "-- new main\n" },
+    })
+    local ok_slip, err_slip = OrbitUpdater.checkForUpdates({ interactive = true, auto_confirm = true })
+    eq(ok_slip, nil)
+    truthy(tostring(err_slip):lower():find("unsafe", 1, true) ~= nil, "zip-slip rejected")
+    truthy(readTextFile(live_dir .. "/_meta.lua"):find("1.1.2", 1, true) ~= nil, "live untouched on zip-slip")
+    eq(readTextFile(tmp_root .. "/evil.lua"), nil, "evil.lua never created")
+
+    -- 3. Rollback restores orbitreader.koplugin.bak if staged rename fails.
+    installFakeArchiver({
+        { path = "orbitreader.koplugin/_meta.lua", content = 'return { name = "orbitreader", version = "1.2.0" }\n' },
+        { path = "orbitreader.koplugin/main.lua", content = "-- new main\n" },
+    })
+    local rename_calls = 0
+    OrbitUpdater._rename_fn = function(src, dst)
+        rename_calls = rename_calls + 1
+        if rename_calls == 2 then return nil, "simulated failure" end
+        return os.rename(src, dst)
+    end
+    local ok_rb, err_rb = OrbitUpdater.checkForUpdates({ interactive = true, auto_confirm = true })
+    eq(ok_rb, nil)
+    truthy(tostring(err_rb):lower():find("rolled back", 1, true) ~= nil, "rollback reported")
+    truthy(readTextFile(live_dir .. "/_meta.lua"):find("1.1.2", 1, true) ~= nil, "original restored by rollback")
+    eq(lfs_stub.attributes(plugins_dir .. "/orbitreader.koplugin.bak", "mode"), nil, "backup moved back to live")
+
+    -- 4. Valid digest installs cleanly, removes temp/bak/stage, and asks for restart.
+    OrbitUpdater._rename_fn = nil
+    restart_msg = nil
+    local ok_good = OrbitUpdater.checkForUpdates({ interactive = true, auto_confirm = true })
+    eq(ok_good, true, "update succeeded")
+    truthy(readTextFile(live_dir .. "/_meta.lua"):find("1.2.0", 1, true) ~= nil, "updated _meta.lua on disk")
+    truthy(readTextFile(live_dir .. "/main.lua"):find("new main", 1, true) ~= nil, "updated main.lua on disk")
+    eq(lfs_stub.attributes(plugins_dir .. "/orbitreader.koplugin.bak", "mode"), nil, ".bak cleaned")
+    eq(lfs_stub.attributes(plugins_dir .. "/.orbitreader_stage", "mode"), nil, "stage cleaned")
+    eq(lfs_stub.attributes(plugins_dir .. "/.orbitreader_update.zip", "mode"), nil, "temp zip cleaned")
+    truthy(restart_msg and restart_msg:find("1.2.0", 1, true) ~= nil, "askForRestart called with remote version")
+
+    -- Clean up temp dir and globals.
+    os.execute("rm -rf '" .. tmp_root .. "'")
+    OrbitUpdater._http_get = nil
+    OrbitUpdater._archiver_factory = nil
+    OrbitUpdater._sha256_fn = nil
+    OrbitUpdater._rename_fn = nil
+    OrbitUpdater._plugin_dir_override = nil
+    OrbitUpdater._lfs = nil
+    UIManager.askForRestart = orig_ask
+    package.loaded["rapidjson"] = orig_rj
+end)
+
+test("Updater: passive 24h auto_check_updates skips when offline or checked recently", function()
+    reset()
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    local http_calls = 0
+    OrbitUpdater._http_get = function()
+        http_calls = http_calls + 1
+        return 200, '{"tag_name":"v1.2.0","draft":false,"prerelease":false,"assets":[]}', {}, "OK"
+    end
+    local orig_rj = package.loaded["rapidjson"]
+    package.loaded["rapidjson"] = makeJsonStub()
+    local nm = package.loaded["ui/network/manager"]
+    local online = false
+    nm.isOnline = function() return online end
+
+    -- Disabled by default.
+    eq(OrbitUpdater.maybeAutoCheck(plugin), false)
+    eq(http_calls, 0)
+
+    -- Enabled, but offline -> 0 HTTP requests.
+    plugin:setSetting("auto_check_updates", true)
+    eq(OrbitUpdater.maybeAutoCheck(plugin), false)
+    eq(http_calls, 0)
+
+    -- Online, checked 1 hour ago -> 0 HTTP requests.
+    online = true
+    plugin:setSetting("last_update_check_ts", os.time() - 3600)
+    eq(OrbitUpdater.maybeAutoCheck(plugin), false)
+    eq(http_calls, 0)
+
+    -- Online, checked >24h ago -> performs exactly 1 quiet check & updates timestamp.
+    plugin:setSetting("last_update_check_ts", os.time() - 90000)
+    eq(OrbitUpdater.maybeAutoCheck(plugin), true)
+    eq(http_calls, 1)
+    truthy((os.time() - plugin:getSetting("last_update_check_ts")) < 60, "timestamp refreshed")
+
+    OrbitUpdater._http_get = nil
+    package.loaded["rapidjson"] = orig_rj
+    nm.isOnline = nil
 end)
 
 -- ------------------------------------------------------------- lifecycle

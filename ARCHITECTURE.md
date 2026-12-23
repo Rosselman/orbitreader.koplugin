@@ -438,6 +438,7 @@ flowchart TD
 | `orbit_search.lua` | Instance-level `ui.search` shadows (`onShowFindAllResults`, `gotoResultsItem`, `onShowSearchDialog`, `searchText`) with $O(1)$ PTF snippets and bottom match steppers | `OrbitSearch.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.close(ui)` |
 | `orbit_frontlight.lua` | Instance-level `ui.devicelistener.onShowFlDialog` shadow with `AndroidPowerD`-safe brightness/warmth steppers, presets, and `Stock…` escape | `OrbitFrontlight.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.open(ui, plugin)`, `.close(ui)` |
 | `orbit_sysmenu.lua` | 3-tab BookOrbit client & system menu (`Book · Device · System`) acting as a `touchmenu_instance`-compatible shim | `OrbitSysMenu.open(ui, plugin, tab_or_state)`, `.close(ui)`, `.current(ui)` |
+| `orbit_updater.lua` | Native GitHub Release OTA updater (`SHA256SUMS.txt` via `ffi/sha2`, pure-FFI `Archiver.Reader`, atomic swap + rollback, `UIManager:askForRestart`) | `OrbitUpdater.compareVersions`, `.httpsGet`, `.checkForUpdates`, `.installRelease`, `.extractAndSwap`, `.maybeAutoCheck` |
 | `icons/` | Stroke SVGs (`stroke="#000000"`, `fill="none"`) referenced as `orbit.<name>`. Config tabs keep KOReader's `appbar.*` icons. | — |
 
 ### Settings (own file `settings/orbitreader.lua` via LuaSettings; never in G_reader_settings)
@@ -470,6 +471,8 @@ flowchart TD
 | `frontlight_card` | true | Replace frontlight dialog via `ui.devicelistener` (`orbit_frontlight`) |
 | `sys_menu` | true | Replace `ReaderMenu` / `TouchMenu` (`orbit_sysmenu`) |
 | `client_mode` | true | Route `Home` and end-of-book `File browser` to BookOrbit when available |
+| `auto_check_updates` | false | Passive 24h GitHub Release check when already online (no Wi-Fi prompt) |
+| `last_update_check_ts` | 0 | Epoch timestamp of last completed update check |
 | `ui_scale` | 1.05 | BookOrbit interface size step (1 – 1.2) |
 
 ---

@@ -85,6 +85,8 @@ local DEFAULTS = {
     sys_menu = true,          -- replace ReaderMenu / TouchMenu with OrbitSysMenu
     frontlight_card = true,   -- replace FrontLightWidget via ui.devicelistener
     client_mode = true,       -- route Home / FileManager requests to BookOrbit
+    auto_check_updates = false, -- passive 24h GitHub release check when online
+    last_update_check_ts = 0,   -- epoch timestamp of last successful update check
     ui_scale = 1.05,          -- BookOrbit interface size step
 }
 
@@ -334,6 +336,10 @@ function OrbitReader:onReaderReady()
     self:applyFrontlightHook()
     self:applyMenuHook()
     self:applyStatusHook()
+    local Updater = loadModule("orbit_updater")
+    if Updater and Updater.maybeAutoCheck then
+        pcall(Updater.maybeAutoCheck, self)
+    end
 end
 
 function OrbitReader:closeAllSurfaces(except)
@@ -996,11 +1002,12 @@ function OrbitReader:addToMainMenu(menu_items)
             end,
         }
     end
-    local function toggle(key, text, help, enabled_func)
+    local function toggle(key, text, help, enabled_func, separator)
         return {
             text = text,
             help_text = help,
             enabled_func = enabled_func,
+            separator = separator,
             checked_func = function() return plugin:getSetting(key) == true end,
             callback = function()
                 plugin:setSetting(key, not plugin:getSetting(key))
@@ -1175,7 +1182,34 @@ function OrbitReader:addToMainMenu(menu_items)
                 function() return plugin.ui.menu ~= nil and loadModule("orbit_sysmenu") ~= nil end),
             toggle("client_mode", _("Dedicated BookOrbit client mode"),
                 _("Routes Home and end-of-book File Browser requests back to BookOrbit when installed. Use KOReader File Browser in System to escape."),
-                function() return true end),
+                function() return true end,
+                true),
+            {
+                text_func = function()
+                    local U = loadModule("orbit_updater")
+                    local ver = (U and U.getInstalledVersion and U.getInstalledVersion()) or "1.2.0"
+                    return string.format(_("Check for updates (v%s)"), ver)
+                end,
+                keep_menu_open = false,
+                callback = function()
+                    local U = loadModule("orbit_updater")
+                    if not U then
+                        notice(_("Updater module unavailable."))
+                        return
+                    end
+                    local ok_nm, NetworkMgr = pcall(require, "ui/network/manager")
+                    if ok_nm and NetworkMgr and NetworkMgr.runWhenOnline then
+                        NetworkMgr:runWhenOnline(function()
+                            U.checkForUpdates({ interactive = true, plugin = plugin })
+                        end)
+                    else
+                        U.checkForUpdates({ interactive = true, plugin = plugin })
+                    end
+                end,
+            },
+            toggle("auto_check_updates", _("Automatically check for updates"),
+                _("Quietly checks GitHub once per day when already online, without prompting to enable Wi-Fi."),
+                function() return loadModule("orbit_updater") ~= nil end),
         },
     }
 end
