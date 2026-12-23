@@ -1127,9 +1127,9 @@ function OrbitReader:addToMainMenu(menu_items)
                                 and plugin:getSetting("top_progress_bar") ~= "off"
                         end,
                         sub_item_table = {
-                            radio("top_progress_style", "pill", _("Medium pill")),
-                            radio("top_progress_style", "thick", _("Thick pill")),
-                            radio("top_progress_style", "thin", _("Thin hairline")),
+                            radio("top_progress_style", "pill", _("Slim pill")),
+                            radio("top_progress_style", "thick", _("Medium pill")),
+                            radio("top_progress_style", "thin", _("Hairline")),
                         },
                     },
                     toggle("top_progress_ticks", _("Show chapter ticks on top progress bar"),

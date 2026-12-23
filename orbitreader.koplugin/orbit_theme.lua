@@ -871,7 +871,12 @@ function Theme.paintTrack(bb, x, y, w, h, o)
     local by = y + math.floor((h - bar_h) / 2)
     local r = o.flat and 0 or math.floor(bar_h / 2)
     local frac = clamp(tonumber(o.frac) or 0, 0, 1)
-    local bw = (not o.flat and o.border and o.border > 0 and o.border_col) and o.border or 0
+    local raw_bw = (type(o.border) == "number" and o.border > 0) and o.border or (o.border == true and 1 or 0)
+    local bw = (not o.flat and raw_bw > 0 and o.border_col) and raw_bw or 0
+    if bw > 1 and bar_h >= 4 then
+        -- Guarantee at least a 2 px inner lane on compact high-DPI pills.
+        bw = math.min(bw, math.max(1, math.floor((bar_h - 2) / 2)))
+    end
     local function xAt(f)
         f = clamp(f, 0, 1)
         if o.mirrored then f = 1 - f end

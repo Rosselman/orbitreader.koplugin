@@ -1750,10 +1750,10 @@ end
 print("orbitreader smoke suite")
 
 -- ---------------------------------------------------------------- meta & guard
-test("Meta: _meta.lua exposes name and v1.1.0 version", function()
+test("Meta: _meta.lua exposes name and v1.1.1 version", function()
     local meta = dofile("orbitreader.koplugin/_meta.lua")
     eq(meta.name, "orbitreader")
-    eq(meta.version, "1.1.0")
+    eq(meta.version, "1.1.1")
     truthy(type(meta.fullname) == "string" and meta.fullname ~= "")
     truthy(type(meta.description) == "string" and meta.description ~= "")
 end)
@@ -3073,12 +3073,33 @@ test("Footer: X4 Pro top progress bar (book/chapter/no-TOC/off, pill/thick/thin,
     local h_pill = Footer.getTopBarHeight(ui)
     truthy(h_pill > h_off, "pill top progress bar expands topBarHeight")
 
-    local rects, rounded = {}, {}
+    local rects, rounded, text_ys = {}, {}, {}
+    local orig_tw_paint = TextWidget.paintTo
+    TextWidget.paintTo = function(self, bb_, x_, y_)
+        table.insert(text_ys, { text = self.text, y = y_ })
+        return orig_tw_paint(self, bb_, x_, y_)
+    end
     local bb = newBB()
     function bb:paintRect(x, y, w, h, c) table.insert(rects, { x = x, y = y, w = w, h = h, c = c }) end
     function bb:paintRoundedRect(x, y, w, h, c, r) table.insert(rounded, { x = x, y = y, w = w, h = h, c = c, r = r }) end
     view:paintTo(bb, 0, 0)
     truthy(#rounded >= 3, "pill draws border + track + fill rounded rects")
+
+    -- X4 layout: slim bordered pill sits strictly ABOVE the status text row.
+    local expected_pill_h = math.max(4, Theme.px(3))
+    local prog_outer = nil
+    for _, r in ipairs(rounded) do
+        if r.w > 200 then
+            if not prog_outer or r.h > prog_outer.h then prog_outer = r end
+        end
+    end
+    truthy(prog_outer ~= nil, "found wide progress track pill")
+    eq(prog_outer.h, expected_pill_h, "slim pill height == max(4, px(3))")
+    local min_text_y = nil
+    for _, t in ipairs(text_ys) do
+        if not min_text_y or t.y < min_text_y then min_text_y = t.y end
+    end
+    truthy(min_text_y ~= nil and (prog_outer.y + prog_outer.h) <= min_text_y, "top progress pill y-band strictly above status text row")
 
     -- 2. top_progress_style = "thick" is taller than "pill", and ticks invert white/black.
     plugin:setSetting("top_progress_style", "thick")
@@ -3086,7 +3107,7 @@ test("Footer: X4 Pro top progress bar (book/chapter/no-TOC/off, pill/thick/thin,
     plugin:onSettingChanged("top_progress_style")
     local h_thick = Footer.getTopBarHeight(ui)
     truthy(h_thick > h_pill, "thick top progress bar taller than medium pill")
-    rects, rounded = {}, {}
+    rects, rounded, text_ys = {}, {}, {}
     view:paintTo(bb, 0, 0)
     local saw_white_tick, saw_black_tick = false, false
     for _, r in ipairs(rects) do
@@ -3098,17 +3119,19 @@ test("Footer: X4 Pro top progress bar (book/chapter/no-TOC/off, pill/thick/thin,
     truthy(saw_white_tick, "top bar book tick inverted white over filled region")
     truthy(saw_black_tick, "top bar book tick black over unfilled region")
 
-    -- 3. top_progress_style = "thin" draws flat rects only in the progress band (ignoring BatteryIcon).
+    -- 3. top_progress_style = "thin" draws flat rects only in the progress band (above text, ignoring BatteryIcon).
     plugin:setSetting("top_progress_style", "thin")
     plugin:onSettingChanged("top_progress_style")
-    rects, rounded = {}, {}
+    rects, rounded, text_ys = {}, {}, {}
     view:paintTo(bb, 0, 0)
+    local thin_band_bottom = Theme.px(2) + math.max(2, Theme.px(2)) + 1
     local prog_rounded = 0
     for _, r in ipairs(rounded) do
-        if r.y >= footer.height + footer.bottom_padding then prog_rounded = prog_rounded + 1 end
+        if r.y < thin_band_bottom then prog_rounded = prog_rounded + 1 end
     end
     eq(prog_rounded, 0, "thin hairline top progress bar draws flat rects only")
     truthy(#rects >= 3, "thin top bar draws bg + track + fill")
+    TextWidget.paintTo = orig_tw_paint
 
     -- 4. top_progress_bar = "chapter" computes chapter fraction, falls back to book when no TOC.
     plugin:setSetting("top_progress_bar", "chapter")
@@ -3166,6 +3189,126 @@ test("Footer: X4 Pro top progress bar (book/chapter/no-TOC/off, pill/thick/thin,
     Footer.disable(ui)
     eq(rawget(footer.progress_bar, "paintTo"), nil)
     eq(rawget(view, "paintTo"), nil)
+    eq(gsettings_writes, 0)
+end)
+
+test("Footer: 300 PPI slim bordered pill keeps inner lane >= 2 px and ReaderTypeset top-margin floor", function()
+    reset()
+    -- 1. Verify Theme.paintTrack keeps >= 2 px inner lane at 300 PPI (scale = 1.5, border > 1).
+    local hi_rounded = {}
+    local hi_bb = newBB()
+    function hi_bb:paintRoundedRect(x, y, w, h, c, r)
+        table.insert(hi_rounded, { x = x, y = y, w = w, h = h, c = c, r = r })
+    end
+    Theme.paintTrack(hi_bb, 20, 4, 400, 5, {
+        frac = 0.5, bar_h = 5, border = 2, border_col = BB.COLOR_DARK_GRAY,
+        track = BB.COLOR_WHITE, fill = BB.COLOR_BLACK, knob = false,
+    })
+    truthy(#hi_rounded >= 3, "300 PPI slim pill paints outer border + inner track + inner fill")
+    eq(hi_rounded[1].h, 5, "outer pill stays 5 px tall")
+    truthy(hi_rounded[2].h >= 2, "inner track lane >= 2 px tall (no border collapse)")
+    truthy(hi_rounded[3].h >= 2, "inner fill lane >= 2 px tall")
+
+    -- 2. Verify "top" mode with progress_bar_position == "below" flips progress bar ABOVE status text.
+    local ReaderView = Widget:extend{}
+    function ReaderView:paintTo(bb, x, y) end
+    local ui = makeUI()
+    local orig_scale = Screen.scaleBySize
+    Screen.scaleBySize = function(_, n) return math.floor(n * 1.5 + 0.5) end
+    local margin_calls = {}
+    ui.document = {
+        getPageCount = function() return 100 end,
+        configurable = { h_page_margins = { 10, 10 }, t_page_margin = 5, b_page_margin = 10 },
+        setPageMargins = function(_, l, t, r, b)
+            table.insert(margin_calls, { l = l, t = t, r = r, b = b })
+        end,
+    }
+    local ReaderTypeset = Widget:extend{}
+    function ReaderTypeset:onSetPageMargins(margins, cb)
+        local l = Screen:scaleBySize(margins[1])
+        local t = Screen:scaleBySize(margins[2])
+        local r = Screen:scaleBySize(margins[3])
+        local b = Screen:scaleBySize(margins[4]) + (self.view.footer.reclaim_height and 0 or self.view.footer:getHeight())
+        self.ui.document:setPageMargins(l, t, r, b)
+        if cb then cb() end
+    end
+    local footer = makeFullFooter({
+        all_at_once = true,
+        progress_bar_position = "below",
+        page_progress = true,
+        battery = true,
+        time = true,
+    })
+    footer.pageno = 25
+    footer.pages = 100
+    footer.percent_finished = 0.25
+    local view = ReaderView:new{
+        footer = footer, footer_visible = true, dialog = ui,
+        dimen = Geom:new{ x = 0, y = 0, w = 1072, h = 1448 },
+    }
+    ui.view = view
+    footer.view = view
+    footer.ui = ui
+    local saved_unscaled = { 10, 5, 10, 10 }
+    ui.typeset = ReaderTypeset:new{
+        ui = ui, view = view,
+        unscaled_margins = { 10, 5, 10, 10 },
+        configurable = ui.document.configurable,
+    }
+
+    local plugin = newPlugin(ui)
+    plugin:setSetting("footer_position", "both")
+    plugin:setSetting("top_progress_bar", "book")
+    plugin:setSetting("top_progress_style", "pill")
+    plugin:onReaderReady()
+
+    -- Small stock top margin (5 * 1.5 = 8 px) raised to >= topBarHeight + px(3).
+    truthy(#margin_calls >= 1, "initial syncTopMargin applied")
+    local min_floor = Footer.getTopBarHeight(ui) + Theme.px(3)
+    truthy(margin_calls[#margin_calls].t >= min_floor, "top margin raised >= topBarHeight + px(3)")
+    eq(ui.typeset.unscaled_margins[2], saved_unscaled[2], "unscaled_margins untouched")
+    eq(ui.document.configurable.t_page_margin, 5, "configurable.t_page_margin untouched")
+    eq(gsettings_writes, 0, "G_reader_settings untouched")
+
+    -- Manual onSetPageMargins call still respects floor and leaves saved margins untouched.
+    local cb_ran = false
+    ui.typeset:onSetPageMargins({ 10, 4, 10, 10 }, function() cb_ran = true end)
+    truthy(cb_ran, "when_applied_callback forwarded")
+    truthy(margin_calls[#margin_calls].t >= min_floor, "onSetPageMargins enforces top margin floor")
+
+    -- Switching to "top" mode with progress_bar_position = "below" paints bar strictly above text.
+    plugin:setSetting("footer_position", "top")
+    plugin:onSettingChanged("footer_position")
+    local top_text_ys, top_bar_y = {}, nil
+    local orig_tw_paint = TextWidget.paintTo
+    TextWidget.paintTo = function(self, bb_, x_, y_)
+        table.insert(top_text_ys, y_)
+        return orig_tw_paint(self, bb_, x_, y_)
+    end
+    local orig_pb_paint = footer.progress_bar.paintTo
+    footer.progress_bar.paintTo = function(bar, bb_, x_, y_)
+        top_bar_y = y_
+        return orig_pb_paint(bar, bb_, x_, y_)
+    end
+    view:paintTo(newBB(), 0, 0)
+    TextWidget.paintTo = orig_tw_paint
+    footer.progress_bar.paintTo = orig_pb_paint
+    truthy(top_bar_y ~= nil and #top_text_ys > 0, "top mode painted both bar and text")
+    truthy(top_bar_y + footer.progress_bar.height <= top_text_ys[1], "top mode flipped 'below' progress bar above text")
+
+    -- Switching to "bottom" restores stock top margin (8 px at 1.5x).
+    plugin:setSetting("footer_position", "bottom")
+    plugin:onSettingChanged("footer_position")
+    eq(margin_calls[#margin_calls].t, Screen:scaleBySize(5), "bottom mode restores stock top margin")
+
+    -- Re-enable "both" then disable() cleanly restores ui.typeset hook and stock top margin.
+    plugin:setSetting("footer_position", "both")
+    plugin:onSettingChanged("footer_position")
+    truthy(margin_calls[#margin_calls].t >= Footer.getTopBarHeight(ui) + Theme.px(3), "both mode raises again")
+    Footer.disable(ui)
+    eq(rawget(ui.typeset, "onSetPageMargins"), nil, "ui.typeset.onSetPageMargins shadow removed")
+    eq(margin_calls[#margin_calls].t, Screen:scaleBySize(5), "disable() restores stock top margin")
+    Screen.scaleBySize = orig_scale
     eq(gsettings_writes, 0)
 end)
 

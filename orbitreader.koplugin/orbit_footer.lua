@@ -23,6 +23,7 @@ Repaints use footer:onUpdateFooter(true), never refreshFooter(true, true)
 (which would re-apply page margins and re-paginate CRE documents).
 ]]
 
+local Event = require("ui/event")
 local Device = require("device")
 local Font = require("ui/font")
 local Geom = require("ui/geometry")
@@ -412,22 +413,23 @@ end
 
 local function topProgressMetrics(s)
     if setting(s, "footer_position", "bottom") ~= "both" then
-        return 0, 0, 0
+        return 0, 0, 0, 0
     end
     local mode = setting(s, "top_progress_bar", "book")
     if mode == "off" or not mode then
-        return 0, 0, 0
+        return 0, 0, 0, 0
     end
     local style = setting(s, "top_progress_style", "pill")
     local prog_h
     if style == "thin" then
         prog_h = math.max(2, px(2))
     elseif style == "thick" then
-        prog_h = math.max(8, px(8))
+        prog_h = math.max(6, px(5))
     else
-        prog_h = math.max(6, px(6))
+        prog_h = math.max(4, px(3))
     end
-    return prog_h, px(3), px(3) -- height, gap above, padding below
+    -- height, top bezel inset, gap below track, bottom clearance
+    return prog_h, px(2), px(2), px(2)
 end
 
 local function clamp01(v)
@@ -753,9 +755,16 @@ end
 
 local function topBarHeight(footer, s)
     local bar_h = math.max(px(24), (type(footer.height) == "number" and footer.height > 0) and footer.height or px(28))
-    local top_pad = math.max(0, tonumber(footer.bottom_padding) or 0)
     local pos = s and setting(s, "footer_position", "bottom") or "bottom"
     if pos == "top" then
+        local st = footer.settings or {}
+        if not st.disable_progress_bar and footer.progress_bar and (footer.progress_bar.height or 0) > 0
+            and st.progress_bar_position == "below" then
+            local p_h = footer.progress_bar.height or 0
+            local top_pad, gap_below, bot_pad = px(2), px(2), px(2)
+            return bar_h, top_pad, top_pad + p_h + gap_below + bar_h + bot_pad
+        end
+        local top_pad = math.max(0, tonumber(footer.bottom_padding) or 0)
         local fc = footer.footer_content
         if fc and type(fc.getSize) == "function" then
             local ok, sz = pcall(fc.getSize, fc)
@@ -765,9 +774,74 @@ local function topBarHeight(footer, s)
         end
         return bar_h, top_pad, bar_h + top_pad
     end
-    local prog_h, prog_gap, prog_pad = topProgressMetrics(s)
-    local extra = prog_h > 0 and (prog_gap + prog_h + prog_pad) or 0
-    return bar_h, top_pad, bar_h + top_pad + extra
+    local prog_h, top_inset, gap_below, bot_pad = topProgressMetrics(s)
+    if prog_h > 0 then
+        return bar_h, top_inset, top_inset + prog_h + gap_below + bar_h + bot_pad
+    end
+    local top_pad = math.max(0, tonumber(footer.bottom_padding) or 0)
+    return bar_h, top_pad, bar_h + top_pad
+end
+
+--- Minimum physical-pixel top margin required so crengine line 1 never clips
+--- behind the opaque top status bar. Returns 0 when top bar is inactive or
+--- reclaim_height is enabled.
+function OrbitFooter.topMarginFloor(footer, s)
+    s = s or (footer and states[footer])
+    if not (footer and s) then return 0 end
+    local pos = setting(s, "footer_position", "bottom")
+    if pos ~= "top" and pos ~= "both" then return 0 end
+    local st = footer.settings or {}
+    if footer.reclaim_height or st.reclaim_height or st.disabled then return 0 end
+    local view = s.view or footer.view or (s.ui and s.ui.view)
+    if view and view.footer_visible == false then return 0 end
+    local _bar_h, _top_pad, total_h = topBarHeight(footer, s)
+    return total_h + px(3)
+end
+
+--- Re-applies document top margin via ReaderTypeset without mutating saved
+--- user settings (G_reader_settings, doc_settings, or configurable).
+function OrbitFooter.syncTopMargin(footer, s, force_floor)
+    s = s or (footer and states[footer])
+    local ui = (s and s.ui) or (footer and footer.ui)
+    local ts = ui and ui.typeset
+    local doc = ui and ui.document
+    if not (ts and doc and type(doc.setPageMargins) == "function") then return false end
+    local m = ts.unscaled_margins
+    if type(m) ~= "table" or #m < 4 then
+        local c = doc.configurable
+        if type(c) == "table" and type(c.h_page_margins) == "table" then
+            m = {
+                c.h_page_margins[1] or 0,
+                c.t_page_margin or 0,
+                c.h_page_margins[2] or 0,
+                c.b_page_margin or 0,
+            }
+        else
+            return false
+        end
+    end
+    local left = Screen:scaleBySize(m[1])
+    local stock_top = Screen:scaleBySize(m[2])
+    local right = Screen:scaleBySize(m[3])
+    local bottom = Screen:scaleBySize(m[4]) + ((footer and footer.reclaim_height) and 0 or (footer and footer.getHeight and footer:getHeight() or 0))
+    local floor_top = (force_floor ~= nil) and force_floor or OrbitFooter.topMarginFloor(footer, s)
+    local eff_top = (floor_top > 0 and stock_top < floor_top) and floor_top or stock_top
+    local key = tostring(left) .. ":" .. tostring(eff_top) .. ":" .. tostring(right) .. ":" .. tostring(bottom)
+    if s and s.applied_margins_key == key then return false end
+    local raw_fn = (s and s.prev_doc_margins) or doc.setPageMargins
+    local ok, err = pcall(raw_fn, doc, left, eff_top, right, bottom)
+    if not ok then
+        logger.warn("orbitreader: setPageMargins failed:", err)
+        return false
+    end
+    if s then
+        s.applied_margins_key = key
+        s.margin_raised = (eff_top > stock_top)
+    end
+    if ui.handleEvent then
+        pcall(ui.handleEvent, ui, Event:new("UpdatePos"))
+    end
+    return true
 end
 
 function OrbitFooter.getTopBarHeight(ui)
@@ -823,7 +897,7 @@ function OrbitFooter.paintTopBar(footer, s, bb, x, y)
     local p = Theme.palette(setting(s, "card_style", nil))
     local face, font_size = resolveFace(footer)
     local bar_h, top_pad, total_h = topBarHeight(footer, s)
-    local prog_h, prog_gap = topProgressMetrics(s)
+    local prog_h, top_inset, gap_below = topProgressMetrics(s)
     local p_margin = Screen.scaleBySize and Screen:scaleBySize(st.progress_margin_width or 10) or (st.progress_margin_width or 10)
     local mx = st.disable_progress_bar and (footer.horizontal_margin or px(10)) or p_margin
     local inner_w = math.max(px(40), sw - 2 * mx)
@@ -834,52 +908,11 @@ function OrbitFooter.paintTopBar(footer, s, bb, x, y)
         Theme.fillRect(bb, x, y + total_h - 1, sw, 1, INK.g2)
     end
 
-    local right_w = 0
-    local right_grp = nil
-    if setting(s, "top_bar_right_status", true) == true then
-        local r_items = {}
-        local bat = makeBatteryToken(footer, face, font_size, p, true)
-        local cluster_gap = math.max(px(6), math.floor(font_size * 0.5))
-        if bat then
-            table.insert(r_items, bat.widget)
-            table.insert(r_items, HorizontalSpan:new{ width = cluster_gap })
-        end
-        table.insert(r_items, makeTextWidget(readClock(), face, true, INK.black))
-        right_grp = hgroup(r_items)
-        right_w = right_grp:getSize().w
-    end
-
-    local left_str = topLeftText(footer, s)
-    local left_w_max = math.max(0, inner_w - right_w - (right_w > 0 and px(12) or 0))
-    local left_tw = nil
-    if left_str ~= "" and left_w_max >= px(32) then
-        left_tw = makeTextWidget(left_str, face, false, INK.g4, left_w_max)
-        if type(left_tw.getFittedText) == "function" then
-            local ok, fitted, add_ellipsis = pcall(left_tw.getFittedText, left_tw)
-            if ok and type(fitted) == "string" and add_ellipsis then
-                local clean_fit = fitted .. "…"
-                freeWidget(left_tw)
-                left_tw = makeTextWidget(clean_fit, face, false, INK.g4, left_w_max)
-            end
-        end
-    end
-
-    if left_tw then
-        local ls = left_tw:getSize()
-        local ly = y + top_pad + math.floor((bar_h - ls.h) / 2)
-        left_tw:paintTo(bb, x + mx, ly)
-        freeWidget(left_tw)
-    end
-    if right_grp then
-        local rs = right_grp:getSize()
-        local ry = y + top_pad + math.floor((bar_h - rs.h) / 2)
-        right_grp:paintTo(bb, x + sw - mx - rs.w, ry)
-        freeWidget(right_grp)
-    end
-
-    -- X4 Pro-style top progress bar aligned flush with left text & right clock.
+    -- X4 layout: slim bordered pill progress bar sits ABOVE the status text row.
+    local text_y = y + top_pad
     if prog_h > 0 then
-        local prog_y = y + top_pad + bar_h + prog_gap
+        local prog_y = y + top_inset
+        text_y = prog_y + prog_h + gap_below
         local style = setting(s, "top_progress_style", "pill")
         local mode = setting(s, "top_progress_bar", "book")
         local frac = OrbitFooter.topProgressFraction(footer, s) or 0
@@ -919,6 +952,49 @@ function OrbitFooter.paintTopBar(footer, s, bb, x, y)
         end
     end
 
+    local right_w = 0
+    local right_grp = nil
+    if setting(s, "top_bar_right_status", true) == true then
+        local r_items = {}
+        local bat = makeBatteryToken(footer, face, font_size, p, true)
+        local cluster_gap = math.max(px(6), math.floor(font_size * 0.5))
+        if bat then
+            table.insert(r_items, bat.widget)
+            table.insert(r_items, HorizontalSpan:new{ width = cluster_gap })
+        end
+        table.insert(r_items, makeTextWidget(readClock(), face, true, INK.black))
+        right_grp = hgroup(r_items)
+        right_w = right_grp:getSize().w
+    end
+
+    local left_str = topLeftText(footer, s)
+    local left_w_max = math.max(0, inner_w - right_w - (right_w > 0 and px(12) or 0))
+    local left_tw = nil
+    if left_str ~= "" and left_w_max >= px(32) then
+        left_tw = makeTextWidget(left_str, face, false, INK.g4, left_w_max)
+        if type(left_tw.getFittedText) == "function" then
+            local ok, fitted, add_ellipsis = pcall(left_tw.getFittedText, left_tw)
+            if ok and type(fitted) == "string" and add_ellipsis then
+                local clean_fit = fitted .. "…"
+                freeWidget(left_tw)
+                left_tw = makeTextWidget(clean_fit, face, false, INK.g4, left_w_max)
+            end
+        end
+    end
+
+    if left_tw then
+        local ls = left_tw:getSize()
+        local ly = text_y + math.floor((bar_h - ls.h) / 2)
+        left_tw:paintTo(bb, x + mx, ly)
+        freeWidget(left_tw)
+    end
+    if right_grp then
+        local rs = right_grp:getSize()
+        local ry = text_y + math.floor((bar_h - rs.h) / 2)
+        right_grp:paintTo(bb, x + sw - mx - rs.w, ry)
+        freeWidget(right_grp)
+    end
+
     s.last_top_h = total_h
     s.last_top_rect = Geom:new{ x = x, y = y, w = sw, h = total_h }
 end
@@ -928,23 +1004,43 @@ local function paintFooterAtTop(footer, s, bb, x, y)
     x, y = x or 0, y or 0
     local view = (s and s.view) or footer.view or (s and s.ui and s.ui.view)
     local sw = (view and view.dimen and view.dimen.w and view.dimen.w > 0) and view.dimen.w or Screen:getWidth()
+    local st = footer.settings or {}
     local bar_h, top_pad, total_h = topBarHeight(footer, s)
     Theme.fillRect(bb, x, y, sw, total_h, INK.white)
     if setting(s, "top_bar_divider", false) == true then
         Theme.fillRect(bb, x, y + total_h - 1, sw, 1, INK.g2)
     end
 
-    if footer.footer_content and type(footer.footer_content.paintTo) == "function" then
+    -- In "top" mode with progress_bar_position == "below" (KOReader bottom default),
+    -- flip the progress bar ABOVE the status text row to match the X4 top layout.
+    local has_bar = not st.disable_progress_bar and footer.progress_bar and (footer.progress_bar.height or 0) > 0
+    if has_bar and st.progress_bar_position == "below" and footer.text_container and footer.text_container[1] then
+        local p_margin = Screen.scaleBySize and Screen:scaleBySize(st.progress_margin_width or 10) or (st.progress_margin_width or 10)
+        local mx = p_margin
+        local prog_y = y + top_pad
+        local p_h = footer.progress_bar.height or 0
+        footer.progress_bar.width = math.max(0, sw - 2 * mx)
+        footer.progress_bar:paintTo(bb, x + mx, prog_y)
+        local text_y = prog_y + p_h + px(2)
+        local rw = footer.text_container[1]
+        local rs = rw:getSize()
+        local tx = x + mx
+        if st.align == "center" then
+            tx = x + math.floor((sw - rs.w) / 2)
+        elseif st.align == "right" then
+            tx = x + sw - mx - rs.w
+        end
+        rw:paintTo(bb, tx, text_y + math.floor((bar_h - rs.h) / 2))
+    elseif footer.footer_content and type(footer.footer_content.paintTo) == "function" then
         footer.footer_content:paintTo(bb, x, y + top_pad)
     elseif footer.text_container and footer.text_container[1] and type(footer.text_container[1].paintTo) == "function" then
-        local p_margin = Screen.scaleBySize and Screen:scaleBySize((footer.settings and footer.settings.progress_margin_width) or 10) or 10
-        local mx = (footer.settings and footer.settings.disable_progress_bar) and (footer.horizontal_margin or px(10)) or p_margin
+        local p_margin = Screen.scaleBySize and Screen:scaleBySize(st.progress_margin_width or 10) or 10
+        local mx = st.disable_progress_bar and (footer.horizontal_margin or px(10)) or p_margin
         local rw = footer.text_container[1]
         local rs = rw:getSize()
         local ry = y + top_pad + math.floor((bar_h - rs.h) / 2)
         rw:paintTo(bb, x + mx, ry)
-        if footer.progress_bar and not (footer.settings and footer.settings.disable_progress_bar)
-            and (footer.progress_bar.height or 0) > 0 then
+        if has_bar then
             footer.progress_bar:paintTo(bb, x + mx, y + total_h - (footer.progress_bar.height or 0))
         end
     end
@@ -1010,6 +1106,47 @@ function OrbitFooter.applyView(footer)
     end
     view.paintTo = s.view_paint
     view.onReaderFooterVisibilityChange = s.view_vis
+end
+
+--- Shadows ui.typeset.onSetPageMargins strictly on the instance so reflowable
+--- EPUBs keep line 1 below the opaque top status bar without mutating saved
+--- margin settings or triggering double crengine re-layouts.
+function OrbitFooter.applyTypeset(footer)
+    local s = states[footer]
+    local ts = s and s.ui and s.ui.typeset
+    if not (s and ts) then return end
+    if s.typeset ~= ts then
+        if s.typeset and rawget(s.typeset, "onSetPageMargins") == s.ts_margins then
+            s.typeset.onSetPageMargins = s.prev_ts_margins
+        end
+        s.typeset = ts
+        s.prev_ts_margins = rawget(ts, "onSetPageMargins")
+        local ts_cls = classOf(ts)
+        s.ts_margins = function(this, margins, when_applied_callback)
+            local orig = s.prev_ts_margins or (ts_cls and ts_cls.onSetPageMargins)
+            local doc = (s.ui and s.ui.document) or (this.ui and this.ui.document)
+            local floor_top = OrbitFooter.topMarginFloor(footer, s)
+            if floor_top <= 0 or not doc or type(doc.setPageMargins) ~= "function" then
+                if orig then return orig(this, margins, when_applied_callback) end
+                return
+            end
+            local prev_raw_doc = rawget(doc, "setPageMargins")
+            local prev_doc_fn = doc.setPageMargins
+            doc.setPageMargins = function(d, left, top, right, bottom, ...)
+                local eff_top = (type(top) == "number" and top < floor_top) and floor_top or top
+                s.applied_margins_key = tostring(left) .. ":" .. tostring(eff_top) .. ":" .. tostring(right) .. ":" .. tostring(bottom)
+                s.margin_raised = (type(top) == "number" and eff_top > top)
+                return prev_doc_fn(d, left, eff_top, right, bottom, ...)
+            end
+            local ok, res = pcall(function()
+                if orig then return orig(this, margins, when_applied_callback) end
+            end)
+            doc.setPageMargins = prev_raw_doc
+            if not ok then error(res, 0) end
+            return res
+        end
+    end
+    ts.onSetPageMargins = s.ts_margins
 end
 
 local function availableTextWidth(footer, s)
@@ -1134,8 +1271,10 @@ function OrbitFooter.enable(ui, plugin)
         OrbitFooter.applyBar(footer)
         OrbitFooter.applyText(footer)
         OrbitFooter.applyView(footer)
+        OrbitFooter.applyTypeset(footer)
         if changed then
             OrbitFooter.markTopBarDirty(footer, s, prev_h)
+            OrbitFooter.syncTopMargin(footer, s)
             local d = footer.footer_content and footer.footer_content.dimen
             UIManager:setDirty((footer.view and footer.view.dialog) or Theme.rootWindow(footer.ui or ui), "ui", d)
         end
@@ -1198,6 +1337,7 @@ function OrbitFooter.enable(ui, plugin)
         if orig then res = orig(this, ...) end
         local pos = setting(s, "footer_position", "bottom")
         if pos == "top" or pos == "both" then
+            OrbitFooter.syncTopMargin(footer, s)
             OrbitFooter.markTopBarDirty(footer, s)
         end
         return res
@@ -1265,6 +1405,8 @@ function OrbitFooter.enable(ui, plugin)
     OrbitFooter.applyBar(footer)
     OrbitFooter.applyText(footer)
     OrbitFooter.applyView(footer)
+    OrbitFooter.applyTypeset(footer)
+    OrbitFooter.syncTopMargin(footer, s)
     OrbitFooter.repaint(footer)
     return true
 end
@@ -1277,6 +1419,13 @@ function OrbitFooter.disable(ui)
     local had_top = setting(s, "footer_position", "bottom") ~= "bottom"
     if had_top then
         OrbitFooter.markTopBarDirty(footer, s, s.last_top_h or 0)
+    end
+    if s.typeset and rawget(s.typeset, "onSetPageMargins") == s.ts_margins then
+        s.typeset.onSetPageMargins = s.prev_ts_margins
+    end
+    if s.margin_raised then
+        s.applied_margins_key = nil
+        OrbitFooter.syncTopMargin(footer, s, 0)
     end
     states[footer] = nil
     clearRowWidget(footer, s)
