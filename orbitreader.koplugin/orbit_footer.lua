@@ -2,24 +2,36 @@
 orbit_footer: reversible BookOrbit styling for KOReader's reading footer.
 
 Only instance-level shadows are used (ARCHITECTURE.md §5):
-  * footer.progress_bar.paintTo: a rounded pill track, fill and chapter
-    ticks, painted strictly inside the bar's own box
-  * footer.updateFooterContainer: calls the original, then re-mutes the
-    caption (footer_text) after mode taps and re-layouts
+  * footer.progress_bar.paintTo: BookOrbit bordered pill track (thick mode)
+    or crisp hairline bar (thin mode) with inverted chapter ticks, painted
+    strictly inside the bar's own box (ProgressWidget globally untouched)
+  * footer.updateFooterText: builds a BookOrbit widget row inside
+    footer.text_container[1] honoring user item selection, order,
+    Dynamic filler (0, 1, or 2), all_at_once vs tap-to-cycle, font size,
+    custom non-NotoSans font faces, and exact reserved height
+  * footer.updateFooterContainer: calls the original, then re-applies our
+    bar shadow and row widget / muted caption
   * footer.onTocReset: drops our tick cache, then calls the original
 
 Nothing that feeds footer:getHeight() is touched (height, bottom_padding,
 bar margins, footer.settings / G_reader_settings), so the CRE bottom margin
 (readertypeset.lua:546-553) and the page layout stay exactly as they were.
 Repaints use footer:onUpdateFooter(true), never refreshFooter(true, true)
-(which would re-apply page margins on CRE).
+(which would re-apply page margins and re-paginate CRE documents).
 ]]
 
+local Device = require("device")
+local Font = require("ui/font")
+local Geom = require("ui/geometry")
+local HorizontalGroup = require("ui/widget/horizontalgroup")
+local HorizontalSpan = require("ui/widget/horizontalspan")
+local TextWidget = require("ui/widget/textwidget")
 local UIManager = require("ui/uimanager")
 local logger = require("logger")
 
 local Theme = require("orbit_theme")
 
+local Screen = Device.screen
 local INK = Theme.INK
 local px = Theme.px
 
@@ -33,15 +45,281 @@ local function footerOf(ui)
 end
 
 local function classOf(obj)
-    -- KOReader classes: instance metatable is the class, class.__index = class.
     return getmetatable(obj)
+end
+
+local function safeCall(fn, default)
+    local ok, res = pcall(fn)
+    if ok and res ~= nil then return res end
+    return default
 end
 
 local function mirrored(bar)
     local ok, BD = pcall(require, "ui/bidi")
     local m = ok and BD and BD.mirroredUILayout and BD.mirroredUILayout() or false
-    if bar.invert_direction then m = not m end
+    if bar and bar.invert_direction then m = not m end
     return m
+end
+
+local function hgroup(items)
+    local t = { align = "center" }
+    for _i, w in ipairs(items) do
+        if w then table.insert(t, w) end
+    end
+    return HorizontalGroup:new(t)
+end
+
+local function freeWidget(w)
+    if w and type(w.free) == "function" then
+        pcall(w.free, w)
+    end
+end
+
+-- Noisy stock symbol/emoji prefixes injected by ReaderFooter's icon/letter
+-- symbol tables (readerfooter.lua:60-115). Never applied to user content
+-- modes (book_title, book_author, book_chapter, custom_text).
+local PREFIX_MODES = {
+    time = true,
+    battery = true,
+    pages_left = true,
+    pages_left_book = true,
+    percentage = true,
+    book_time_to_read = true,
+    chapter_time_to_read = true,
+    bookmark_count = true,
+    frontlight = true,
+    frontlight_warmth = true,
+    mem_usage = true,
+    wifi_status = true,
+}
+
+local STOCK_PREFIX_GLYPHS = {
+    "⌚", "🕓", "⏳", "🔋", "", "", "", "",
+    "☼", "💡", "⇒", "⇐", "↣", "↢", "⤠", "⤟",
+    "⤻", "⥖", "\u{F097}", "‹", "›", "«", "»",
+    "✺", "⊛", "->", "=>",
+}
+
+local function stripStockPrefix(text, mode_name, item_prefix)
+    local s = tostring(text or "")
+    -- Remove bidi isolate/control markers around prefixes before stripping.
+    s = s:gsub("^\226\129\166", ""):gsub("\226\129\169$", "")
+    if mode_name == "wifi_status" then
+        if s:find("", 1, true) then return "Wi-Fi off" end
+        if s:find("", 1, true) then return "Wi-Fi" end
+    end
+    if not PREFIX_MODES[mode_name] then
+        return s
+    end
+    local changed = true
+    while changed do
+        changed = false
+        s = s:gsub("^%s+", "")
+        for _i, g in ipairs(STOCK_PREFIX_GLYPHS) do
+            if s:sub(1, #g) == g then
+                s = s:sub(#g + 1)
+                changed = true
+                break
+            end
+        end
+    end
+    -- Strip compact/letter colon tags like "B:", "BM:", "R:", "TB:", "TC:", "L:", "LW:", "M:", "W:".
+    if item_prefix == "letters" then
+        s = s:gsub("^[A-Z]+:%s*", "")
+    end
+    s = s:gsub("^%s+", ""):gsub("%s+$", "")
+    return s
+end
+
+local function resolveSeparator(settings)
+    local sep = settings and settings.items_separator
+    if sep == "bar" or sep == nil then
+        return " · "
+    elseif sep == "bullet" then
+        return " • "
+    elseif sep == "dot" then
+        return " · "
+    elseif sep == "none" then
+        return (settings and settings.item_prefix == "compact_items") and " " or "  "
+    end
+    return " · "
+end
+
+local function resolveFace(footer)
+    local st = footer.settings or {}
+    local size = tonumber(st.text_font_size) or 14
+    local custom_name = st.item_font_name
+    local face_path = tostring(st.text_font_face or "")
+    local is_default_noto = (custom_name == nil or custom_name == "" or tostring(custom_name):lower():find("notosans", 1, true) ~= nil)
+        and (face_path == "" or face_path:lower():find("notosans", 1, true) ~= nil)
+    if not is_default_noto and footer.footer_text_face then
+        return footer.footer_text_face, size
+    end
+    local face = safeCall(function()
+        return Font:getFace("NotoSans-Regular.ttf", size)
+    end, nil)
+    return face or footer.footer_text_face or Theme.face(size, "sans"), size
+end
+
+local function readBattery(footer)
+    if Device.hasBattery and not safeCall(function() return Device:hasBattery() end, true) then
+        return nil, false
+    end
+    local powerd = safeCall(function() return Device:getPowerDevice() end, nil)
+    if not powerd then return nil, false end
+    local main_lvl = safeCall(function() return powerd:getCapacity() end, nil)
+    if type(main_lvl) ~= "number" then return nil, false end
+    local batt_lvl = main_lvl
+    local is_charging = safeCall(function() return powerd:isCharging() end, false) == true
+    if Device.hasAuxBattery and safeCall(function() return Device:hasAuxBattery() end, false)
+        and safeCall(function() return powerd:isAuxBatteryConnected() end, false) then
+        local aux_lvl = safeCall(function() return powerd:getAuxCapacity() end, 0)
+        batt_lvl = main_lvl + (type(aux_lvl) == "number" and aux_lvl or 0)
+        is_charging = safeCall(function() return powerd:isAuxCharging() end, false) == true
+    end
+    local st = footer.settings or {}
+    if st.all_at_once and batt_lvl > (st.battery_hide_threshold or 100) then
+        return nil, false
+    end
+    return math.floor(Theme.clamp(batt_lvl, 0, 100) + 0.5), is_charging
+end
+
+local function readClock()
+    local twelve = G_reader_settings ~= nil and G_reader_settings:isTrue("twelve_hour_clock") == true
+    local ok_dt, dt = pcall(require, "datetime")
+    if ok_dt and type(dt) == "table" and type(dt.secondsToHour) == "function" then
+        local ok_c, formatted = pcall(dt.secondsToHour, os.time(), twelve)
+        if ok_c and type(formatted) == "string" and formatted ~= "" then
+            return formatted
+        end
+    end
+    return os.date(twelve and "%I:%M" or "%H:%M"):gsub("^0(%d:)", "%1")
+end
+
+local function textGeneratorFor(footer, mode_name)
+    if footer.textGeneratorMap and type(footer.textGeneratorMap[mode_name]) == "function" then
+        return footer.textGeneratorMap[mode_name]
+    end
+    local cls = classOf(footer)
+    if cls and cls.textGeneratorMap and type(cls.textGeneratorMap[mode_name]) == "function" then
+        return cls.textGeneratorMap[mode_name]
+    end
+    return nil
+end
+
+local function makeTextWidget(str, face, bold, color, max_w)
+    return TextWidget:new{
+        text = tostring(str or ""),
+        face = face,
+        bold = bold == true,
+        fgcolor = color,
+        max_width = max_w,
+        padding = 0,
+    }
+end
+
+local function buildItemToken(footer, mode_name, face, font_size, p, max_w)
+    local st = footer.settings or {}
+    if mode_name == "battery" then
+        local cap, charging = readBattery(footer)
+        if cap == nil then return nil end
+        local font_px = (face and face.size) or (Screen.scaleBySize and Screen:scaleBySize(font_size)) or font_size
+        local max_h = (type(footer.height) == "number" and footer.height > 8) and (footer.height - 4) or 14
+        local bh = Theme.clamp(math.floor(font_px * 0.72 + 0.5), 9, math.min(14, max_h))
+        local pct_str = tostring(cap) .. "%"
+        local icon = Theme.BatteryIcon:new{
+            capacity = cap,
+            charging = charging,
+            height = bh,
+            fg = INK.black,
+            charging_col = Theme.isColor() and p.accent or INK.black,
+        }
+        local lbl = makeTextWidget(pct_str, face, st.text_font_bold == true, INK.g4)
+        local grp = hgroup({
+            icon,
+            HorizontalSpan:new{ width = math.max(2, px(3)) },
+            lbl,
+        })
+        return { kind = "battery", widget = grp, text = pct_str }
+    elseif mode_name == "time" then
+        local clock = readClock()
+        local tw = makeTextWidget(clock, face, true, INK.black)
+        return { kind = "time", widget = tw, text = clock }
+    end
+
+    local gen = textGeneratorFor(footer, mode_name)
+    if not gen then return nil end
+    local ok, raw, is_merge = pcall(gen, footer)
+    if not ok or raw == nil or raw == "" then return nil end
+
+    local cleaned = stripStockPrefix(raw, mode_name, st.item_prefix)
+    if mode_name == "additional_content" and (st.items_separator == "bar" or st.items_separator == nil) then
+        cleaned = cleaned:gsub(" | ", " · ")
+    end
+    if cleaned == "" then return nil end
+
+    local truncatable = (mode_name == "book_title" or mode_name == "book_author" or mode_name == "book_chapter")
+    local item_max_w = nil
+    if truncatable and max_w and max_w > 0 then
+        local pct_key = mode_name .. "_max_width_pct"
+        local pct = tonumber(st[pct_key]) or 30
+        item_max_w = math.max(px(40), math.floor(max_w * pct / 100))
+    end
+    local tw = makeTextWidget(cleaned, face, st.text_font_bold == true, INK.g4, item_max_w)
+    return {
+        kind = mode_name,
+        widget = tw,
+        text = cleaned,
+        truncatable = truncatable,
+        is_merge = is_merge == true,
+        max_w = item_max_w,
+    }
+end
+
+local function isAdjacentCluster(prev, cur)
+    return (prev.kind == "battery" and cur.kind == "time")
+        or (prev.kind == "time" and cur.kind == "battery")
+end
+
+local function buildSegmentWidget(tokens, face, sep_str, cluster_gap)
+    local children = {}
+    local sep_widgets = {}
+    for i, tok in ipairs(tokens) do
+        if i > 1 then
+            local prev = tokens[i - 1]
+            if isAdjacentCluster(prev, tok) then
+                table.insert(children, HorizontalSpan:new{ width = cluster_gap })
+            elseif not prev.is_merge and not tok.is_merge then
+                local sep = makeTextWidget(sep_str, face, false, INK.g6)
+                table.insert(sep_widgets, sep)
+                table.insert(children, sep)
+            end
+        end
+        table.insert(children, tok.widget)
+    end
+    return hgroup(children), sep_widgets
+end
+
+local function measureSegment(tokens, face, sep_str, cluster_gap)
+    local w = 0
+    local sep_w = 0
+    if sep_str ~= "" then
+        local probe = makeTextWidget(sep_str, face, false, INK.g6)
+        sep_w = probe:getSize().w
+        freeWidget(probe)
+    end
+    for i, tok in ipairs(tokens) do
+        if i > 1 then
+            local prev = tokens[i - 1]
+            if isAdjacentCluster(prev, tok) then
+                w = w + cluster_gap
+            elseif not prev.is_merge and not tok.is_merge then
+                w = w + sep_w
+            end
+        end
+        w = w + tok.widget:getSize().w
+    end
+    return w
 end
 
 function OrbitFooter.isEnabled(ui)
@@ -74,10 +352,10 @@ function OrbitFooter.ticks(footer, s)
     return list
 end
 
---- Replacement for ProgressWidget:paintTo on the footer's bar instance.
+--- Replacement for ProgressWidget:paintTo on the footer's bar instance ONLY.
+--- ProgressWidget globally is never mutated.
 function OrbitFooter.paintBar(footer, bar, bb, x, y)
     local w, h = bar.width or 0, bar.height or 0
-    local Geom = require("ui/geometry")
     if not bar.dimen then
         bar.dimen = Geom:new{ x = x, y = y, w = w, h = h }
     else
@@ -88,25 +366,227 @@ function OrbitFooter.paintBar(footer, bar, bb, x, y)
     if not s then return end
     local style = s.plugin and s.plugin.getSetting and s.plugin:getSetting("card_style") or nil
     local p = Theme.palette(style)
+    local st = footer.settings or {}
     local inset = math.max(0, (bar.margin_h or 0))
     local tw = w - 2 * inset
     if tw <= 0 then return end
-    local bar_h = Theme.clamp(math.floor(h * 0.5), math.max(2, px(3)), px(8))
-    bar_h = math.min(bar_h, h)
+
     local pct = type(bar.percentage) == "number" and bar.percentage or 0
-    local chapter_mode = footer.settings and footer.settings.chapter_progress_bar
-    Theme.paintTrack(bb, x + inset, y, tw, h, {
-        palette = p,
-        frac = pct,
-        bar_h = bar_h,
-        track = INK.ge,
-        fill = Theme.isColor() and p.accent or INK.black,
-        ticks = (not chapter_mode) and OrbitFooter.ticks(footer, s) or nil,
-        tick_col = INK.g8,
-        tick_h = math.min(h, bar_h + px(4)),
-        mirrored = mirrored(bar),
-        knob = false,
-    })
+    local chapter_mode = st.chapter_progress_bar == true
+    local show_ticks = (st.toc_markers ~= false) and (not chapter_mode)
+    local tick_w = math.max(1, tonumber(bar.tick_width) or Theme.hair())
+    local is_thin = (st.progress_style_thin == true) or (h < math.max(5, px(6)))
+
+    if is_thin then
+        local bar_h = math.max(1, math.min(h, px(3)))
+        Theme.paintTrack(bb, x + inset, y, tw, h, {
+            palette = p,
+            frac = pct,
+            bar_h = bar_h,
+            flat = true,
+            track = INK.ge,
+            fill = Theme.isColor() and p.accent or INK.black,
+            ticks = show_ticks and OrbitFooter.ticks(footer, s) or nil,
+            tick_col = INK.black,
+            tick_fill_col = INK.white,
+            tick_w = math.max(1, tick_w),
+            mirrored = mirrored(bar),
+            knob = false,
+        })
+    else
+        local bar_h = Theme.clamp(math.floor(h * 0.72 + 0.5), math.max(6, px(6)), math.min(h, px(10)))
+        local border = 1
+        Theme.paintTrack(bb, x + inset, y, tw, h, {
+            palette = p,
+            frac = pct,
+            bar_h = bar_h,
+            border = border,
+            border_col = INK.g8,
+            track = INK.white,
+            fill = Theme.isColor() and p.accent or INK.black,
+            ticks = show_ticks and OrbitFooter.ticks(footer, s) or nil,
+            tick_col = INK.black,
+            tick_fill_col = INK.white,
+            tick_w = tick_w,
+            mirrored = mirrored(bar),
+            knob = false,
+        })
+    end
+end
+
+--- Resolves active user-configured modes split into segments by dynamic_filler.
+--- Preserves exact user selection, order, and all_at_once vs tap-to-cycle mode.
+function OrbitFooter.collectSegments(footer)
+    local st = footer.settings or {}
+    if not (footer.mode_index and #footer.mode_index > 0) then return nil end
+    if footer.has_no_mode then return nil end
+
+    if not st.all_at_once then
+        local m = footer.mode_index[footer.mode]
+        if not m or m == "off" or not st[m] then return nil end
+        if m == "dynamic_filler" or m == "dynamic_filler2" then return nil end
+        return { { m } }
+    end
+
+    local filler_enabled = st.disable_progress_bar or st.progress_bar_position ~= "alongside"
+    local segs = { {} }
+    for _i, m in ipairs(footer.mode_index) do
+        if st[m] then
+            if m == "dynamic_filler" or m == "dynamic_filler2" then
+                if filler_enabled then
+                    table.insert(segs, {})
+                end
+            else
+                table.insert(segs[#segs], m)
+            end
+        end
+    end
+    -- Collapse empty outer/adjacent segments (keeping up to 3: left, center, right).
+    local non_empty = {}
+    for _i, seg in ipairs(segs) do
+        if #seg > 0 then table.insert(non_empty, seg) end
+    end
+    if #non_empty == 0 then return nil end
+    if #non_empty > 3 then
+        -- Merge excess tail into segment 3.
+        local tail = non_empty[3]
+        for i = 4, #non_empty do
+            for _j, m in ipairs(non_empty[i]) do table.insert(tail, m) end
+        end
+        return { non_empty[1], non_empty[2], tail }
+    end
+    -- Preserve leading/trailing filler semantics when only 1 non-empty segment exists.
+    return segs
+end
+
+--- Builds a BookOrbit HorizontalGroup row widget for ReaderFooter.text_container.
+--- Returns widget, width (or nil when no custom row applies).
+function OrbitFooter.buildRow(footer, s, max_w)
+    if not (footer and s) then return nil end
+    local st = footer.settings or {}
+    local raw_segs = OrbitFooter.collectSegments(footer)
+    if not raw_segs then return nil end
+
+    local style = s.plugin and s.plugin.getSetting and s.plugin:getSetting("card_style") or nil
+    local p = Theme.palette(style)
+    local face, font_size = resolveFace(footer)
+    local sep_str = resolveSeparator(st)
+    local cluster_gap = math.max(px(6), math.floor(font_size * 0.5))
+
+    local tok_segs = {}
+    local has_any = false
+    for _i, seg in ipairs(raw_segs) do
+        local toks = {}
+        for _j, m in ipairs(seg) do
+            local tok = buildItemToken(footer, m, face, font_size, p, max_w)
+            if tok then
+                table.insert(toks, tok)
+                has_any = true
+            end
+        end
+        table.insert(tok_segs, toks)
+    end
+    if not has_any then return nil end
+
+    local active_segs = {}
+    local has_filler = #raw_segs > 1
+    if not has_filler then
+        active_segs = { tok_segs[1] }
+    else
+        -- Preserve leading/trailing empty filler slots so left-only and
+        -- right-only filler layouts align properly; collapse adjacent empties.
+        for _i, toks in ipairs(tok_segs) do
+            if #toks > 0 or #active_segs == 0 or #active_segs[#active_segs] > 0 then
+                table.insert(active_segs, toks)
+            end
+        end
+        if #active_segs > 3 then
+            local tail = active_segs[3]
+            for i = 4, #active_segs do
+                for _j, tok in ipairs(active_segs[i]) do table.insert(tail, tok) end
+            end
+            active_segs = { active_segs[1], active_segs[2], tail }
+        end
+    end
+
+    -- Overflow protection: shrink truncatable title/author/chapter items so
+    -- right-aligned battery/clock never get pushed off-screen.
+    if max_w and max_w > 0 then
+        local min_gap = px(8)
+        local widths = {}
+        local sum_w = 0
+        local trunc_toks = {}
+        for i, toks in ipairs(active_segs) do
+            widths[i] = measureSegment(toks, face, sep_str, cluster_gap)
+            sum_w = sum_w + widths[i]
+            for _j, tok in ipairs(toks) do
+                if tok.truncatable then table.insert(trunc_toks, tok) end
+            end
+        end
+        local gap_budget = math.max(0, #active_segs - 1) * min_gap
+        local overflow = (sum_w + gap_budget) - max_w
+        if overflow > 0 and #trunc_toks > 0 then
+            for _i, tok in ipairs(trunc_toks) do
+                if overflow <= 0 then break end
+                local cur_w = tok.widget:getSize().w
+                local target_w = math.max(px(40), cur_w - overflow)
+                if target_w < cur_w then
+                    freeWidget(tok.widget)
+                    tok.widget = makeTextWidget(tok.text, face, st.text_font_bold == true, INK.g4, target_w)
+                    overflow = overflow - (cur_w - tok.widget:getSize().w)
+                end
+            end
+        end
+    end
+
+    local seg_widgets = {}
+    local seg_widths = {}
+    local total_content_w = 0
+    for i, toks in ipairs(active_segs) do
+        local sw, _ = buildSegmentWidget(toks, face, sep_str, cluster_gap)
+        local w = sw:getSize().w
+        seg_widgets[i] = sw
+        seg_widths[i] = w
+        total_content_w = total_content_w + w
+    end
+
+    if #seg_widgets == 1 then
+        return seg_widgets[1], seg_widths[1]
+    end
+
+    local row_items = {}
+    if #seg_widgets == 2 then
+        local lw, rw = seg_widths[1], seg_widths[2]
+        local avail = max_w or (lw + rw)
+        local gap = math.max(px(6), avail - lw - rw)
+        table.insert(row_items, seg_widgets[1])
+        table.insert(row_items, HorizontalSpan:new{ width = gap })
+        table.insert(row_items, seg_widgets[2])
+    else
+        local lw, cw, rw = seg_widths[1], seg_widths[2], seg_widths[3]
+        local avail = max_w or (lw + cw + rw)
+        local half = math.floor((avail - cw) / 2)
+        local g1 = math.max(px(6), half - lw)
+        local g2 = math.max(px(6), (avail - cw - lw - g1) - rw)
+        table.insert(row_items, seg_widgets[1])
+        table.insert(row_items, HorizontalSpan:new{ width = g1 })
+        table.insert(row_items, seg_widgets[2])
+        table.insert(row_items, HorizontalSpan:new{ width = g2 })
+        table.insert(row_items, seg_widgets[3])
+    end
+
+    local row = hgroup(row_items)
+    return row, row:getSize().w
+end
+
+local function clearRowWidget(footer, s)
+    if s.row_widget then
+        if footer.text_container and footer.text_container[1] == s.row_widget then
+            footer.text_container[1] = footer.footer_text
+        end
+        freeWidget(s.row_widget)
+        s.row_widget = nil
+    end
 end
 
 function OrbitFooter.applyText(footer)
@@ -114,7 +594,6 @@ function OrbitFooter.applyText(footer)
     local t = footer.footer_text
     if not (s and t) then return end
     if s.text ~= t then
-        -- A new caption widget: remember its own colour before muting it.
         s.text = t
         s.had_fg = rawget(t, "fgcolor") ~= nil
         s.prev_fg = rawget(t, "fgcolor")
@@ -127,12 +606,89 @@ function OrbitFooter.applyBar(footer)
     local pb = footer.progress_bar
     if not (s and pb) then return end
     if s.pb ~= pb then
-        -- Defensive: the bar instance is normally never replaced (readerfooter.lua:582).
         if s.pb and rawget(s.pb, "paintTo") == s.paint then s.pb.paintTo = s.prev_pb_paint end
         s.pb = pb
         s.prev_pb_paint = rawget(pb, "paintTo")
     end
     pb.paintTo = s.paint
+end
+
+--- Computes the available width inside ReaderFooter.text_container.
+local function availableTextWidth(footer)
+    local sw = footer._saved_screen_width or Screen:getWidth()
+    local st = footer.settings or {}
+    local h_margin = footer.horizontal_margin or 0
+    local p_margin = Screen.scaleBySize and Screen:scaleBySize(st.progress_margin_width or 10) or (st.progress_margin_width or 10)
+    if st.disable_progress_bar then
+        return math.max(1, math.floor(sw - 2 * h_margin))
+    elseif st.progress_bar_position ~= "alongside" then
+        if st.align == "center" or st.dynamic_filler or st.dynamic_filler2 then
+            return math.max(1, math.floor(sw - 2 * p_margin))
+        end
+        return math.max(1, math.floor(sw - 2 * h_margin))
+    else
+        local min_pct = tonumber(st.progress_bar_min_width_pct) or 20
+        local max_ratio = (100 - min_pct) / 100
+        return math.max(1, math.floor(max_ratio * sw - 2 * p_margin - h_margin))
+    end
+end
+
+function OrbitFooter.updateRow(footer, s)
+    if not (s and footer.text_container) then return false end
+    if footer.view and not footer.view.footer_visible then
+        clearRowWidget(footer, s)
+        return false
+    end
+    local max_w = availableTextWidth(footer)
+    local ok, row, row_w = pcall(OrbitFooter.buildRow, footer, s, max_w)
+    if not ok then
+        logger.warn("orbitreader: footer row build failed:", row)
+        clearRowWidget(footer, s)
+        return false
+    end
+    if not row then
+        clearRowWidget(footer, s)
+        OrbitFooter.applyText(footer)
+        return false
+    end
+
+    clearRowWidget(footer, s)
+    s.row_widget = row
+    footer.text_container[1] = row
+
+    local st = footer.settings or {}
+    local sw = footer._saved_screen_width or Screen:getWidth()
+    local h_margin = footer.horizontal_margin or 0
+    local p_margin = Screen.scaleBySize and Screen:scaleBySize(st.progress_margin_width or 10) or (st.progress_margin_width or 10)
+    if st.disable_progress_bar then
+        footer.text_width = row_w
+        if footer.progress_bar then footer.progress_bar.width = 0 end
+    elseif st.progress_bar_position ~= "alongside" then
+        footer.text_width = (st.dynamic_filler or st.dynamic_filler2) and max_w or row_w
+        if footer.progress_bar then
+            footer.progress_bar.width = math.max(0, math.floor(sw - 2 * p_margin))
+        end
+    else
+        if st.progress_bar_lock_width then
+            local min_pct = tonumber(st.progress_bar_min_width_pct) or 20
+            local bar_w = math.floor(min_pct / 100 * sw)
+            footer.text_width = math.max(0, sw - bar_w + h_margin)
+            if footer.progress_bar then footer.progress_bar.width = bar_w end
+        else
+            footer.text_width = math.min(max_w, row_w) + h_margin
+            if footer.progress_bar then
+                footer.progress_bar.width = math.max(0, math.floor(sw - 2 * p_margin - footer.text_width))
+            end
+        end
+    end
+    if footer.text_container.dimen then
+        footer.text_container.dimen.w = footer.text_width
+        -- Keep reserved container height invariant!
+    end
+    if footer.horizontal_group and footer.horizontal_group.resetLayout then
+        footer.horizontal_group:resetLayout()
+    end
+    return true
 end
 
 function OrbitFooter.repaint(footer)
@@ -180,9 +736,36 @@ function OrbitFooter.enable(ui, plugin)
         if fn then a, b = fn(this, ...) end
         OrbitFooter.applyBar(this)
         OrbitFooter.applyText(this)
+        if s.row_widget and this.text_container then
+            this.text_container[1] = s.row_widget
+        end
         return a, b
     end
     footer.updateFooterContainer = s.ufc
+
+    s.prev_uft = rawget(footer, "updateFooterText")
+    s.uft = function(this, force_repaint, full_repaint)
+        -- Let stock updateFooterText compute sizing/visibility safely without painting stock text first.
+        clearRowWidget(this, s)
+        local fn = s.prev_uft or (cls and cls.updateFooterText)
+        if fn then fn(this, false, false) end
+        OrbitFooter.updateRow(this, s)
+        if force_repaint then
+            if this.view and this.view.footer_visible and not full_repaint then
+                if UIManager.widgetRepaint then
+                    pcall(UIManager.widgetRepaint, UIManager, this, 0, 0)
+                end
+                local d = this.footer_content and this.footer_content.dimen
+                if d then
+                    UIManager:setDirty(this.view.dialog or Theme.rootWindow(this.ui), "ui", d)
+                end
+            else
+                local d = this.footer_content and this.footer_content.dimen
+                UIManager:setDirty(this.view and this.view.dialog or Theme.rootWindow(this.ui), "ui", d)
+            end
+        end
+    end
+    footer.updateFooterText = s.uft
 
     s.prev_toc = rawget(footer, "onTocReset")
     s.toc = function(this, ...)
@@ -198,17 +781,22 @@ function OrbitFooter.enable(ui, plugin)
     return true
 end
 
---- Removes every shadow and restores the caption colour.
+--- Removes every shadow and restores stock caption colour & widgets.
 function OrbitFooter.disable(ui)
     local footer = footerOf(ui)
     local s = footer and states[footer]
     if not s then return false end
     states[footer] = nil
+    clearRowWidget(footer, s)
     if s.pb and rawget(s.pb, "paintTo") == s.paint then s.pb.paintTo = s.prev_pb_paint end
     if rawget(footer, "updateFooterContainer") == s.ufc then footer.updateFooterContainer = s.prev_ufc end
+    if rawget(footer, "updateFooterText") == s.uft then footer.updateFooterText = s.prev_uft end
     if rawget(footer, "onTocReset") == s.toc then footer.onTocReset = s.prev_toc end
     if s.text then
         if s.had_fg then s.text.fgcolor = s.prev_fg else s.text.fgcolor = nil end
+    end
+    if footer.horizontal_group and footer.horizontal_group.resetLayout then
+        footer.horizontal_group:resetLayout()
     end
     OrbitFooter.repaint(footer)
     return true

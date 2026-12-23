@@ -869,22 +869,47 @@ function Theme.paintTrack(bb, x, y, w, h, o)
     if o.clear then Theme.fillRect(bb, x, y, w, h, o.clear) end
     local bar_h = math.max(1, math.min(o.bar_h or h, h))
     local by = y + math.floor((h - bar_h) / 2)
-    local r = math.floor(bar_h / 2)
+    local r = o.flat and 0 or math.floor(bar_h / 2)
     local frac = clamp(tonumber(o.frac) or 0, 0, 1)
+    local bw = (not o.flat and o.border and o.border > 0 and o.border_col) and o.border or 0
     local function xAt(f)
         f = clamp(f, 0, 1)
         if o.mirrored then f = 1 - f end
         return x + math.floor(f * w + 0.5)
     end
-    Theme.fillRounded(bb, x, by, w, bar_h, o.track or p.track, r)
-    local fw = math.floor(frac * w + 0.5)
+    local inner_x, inner_y, inner_w, inner_h, inner_r = x, by, w, bar_h, r
+    if bw > 0 and bar_h > 2 * bw and w > 2 * bw then
+        Theme.fillRounded(bb, x, by, w, bar_h, o.border_col, r)
+        inner_x = x + bw
+        inner_y = by + bw
+        inner_w = w - 2 * bw
+        inner_h = bar_h - 2 * bw
+        inner_r = math.floor(inner_h / 2)
+        Theme.fillRounded(bb, inner_x, inner_y, inner_w, inner_h, o.track or p.track, inner_r)
+        xAt = function(f)
+            f = clamp(f, 0, 1)
+            if o.mirrored then f = 1 - f end
+            return inner_x + math.floor(f * inner_w + 0.5)
+        end
+    elseif o.flat then
+        Theme.fillRect(bb, inner_x, inner_y, inner_w, inner_h, o.track or p.track)
+    else
+        Theme.fillRounded(bb, inner_x, inner_y, inner_w, inner_h, o.track or p.track, inner_r)
+    end
+    local fw = math.floor(frac * inner_w + 0.5)
     if fw > 0 then
-        fw = math.max(fw, math.min(w, bar_h))
-        local fx = o.mirrored and (x + w - fw) or x
-        Theme.fillRounded(bb, fx, by, fw, bar_h, o.fill or p.fill, r)
+        if not o.flat then
+            fw = math.max(fw, math.min(inner_w, inner_h))
+        end
+        local fx = o.mirrored and (inner_x + inner_w - fw) or inner_x
+        if o.flat then
+            Theme.fillRect(bb, fx, inner_y, fw, inner_h, o.fill or p.fill)
+        else
+            Theme.fillRounded(bb, fx, inner_y, fw, inner_h, o.fill or p.fill, inner_r)
+        end
     end
     if o.ticks then
-        local tw = math.max(1, Theme.hair())
+        local tw = math.max(1, o.tick_w or Theme.hair())
         local th = math.min(h, o.tick_h or (bar_h + px(4)))
         local ty = y + math.floor((h - th) / 2)
         for _i, t in ipairs(o.ticks) do
@@ -892,9 +917,9 @@ function Theme.paintTrack(bb, x, y, w, h, o)
                 local tx = xAt(t)
                 local filled = t <= frac
                 local col = filled and (o.tick_fill_col or INK.white) or (o.tick_col or p.tick)
-                -- Inside the filled part the tick only cuts the bar.
-                if filled then
-                    Theme.fillRect(bb, tx, by, tw, bar_h, col)
+                -- Inside the filled part (or a flat/bordered bar) the tick cuts the bar.
+                if filled or bw > 0 or o.flat then
+                    Theme.fillRect(bb, tx, inner_y, tw, inner_h, col)
                 else
                     Theme.fillRect(bb, tx, ty, tw, th, col)
                 end
@@ -943,24 +968,38 @@ end
 
 --- Horizontal BookOrbit battery icon: rounded body, right terminal nub,
 --- proportional inner fill bar, and crisp charging tick.
+--- Optional width/height scale it cleanly to match compact surfaces (footer).
 local BatteryIcon = Widget:extend{
     capacity = 0,
     charging = false,
     fg = nil,
     charging_col = nil,
+    width = nil,
+    height = nil,
 }
 Theme.BatteryIcon = BatteryIcon
 
+function BatteryIcon:_dims()
+    if self.height or self.width then
+        local bh = math.max(6, self.height or px(11))
+        local bw = math.max(10, self.width or math.floor(bh * 1.9 + 0.5))
+        local nw = math.max(1, math.floor(bh * 0.18 + 0.5))
+        local nh = math.max(2, math.floor(bh * 0.42 + 0.5))
+        local b = bh <= px(11) and 1 or math.max(1, px(1.25))
+        local r = math.max(1, math.floor(bh * 0.22 + 0.5))
+        local inner_pad = math.max(1, math.floor(bh * 0.12 + 0.5))
+        return bw, bh, nw, nh, b, r, inner_pad
+    end
+    return px(21), px(11), px(2), px(4.5), math.max(1, px(1.5)), px(2.5), math.max(1, px(1.5))
+end
+
 function BatteryIcon:getSize()
-    return Geom:new{ w = px(21) + px(2), h = px(11) }
+    local bw, bh, nw = self:_dims()
+    return Geom:new{ w = bw + nw, h = bh }
 end
 
 function BatteryIcon:paintTo(bb, x, y)
-    local bw, bh = px(21), px(11)
-    local nw, nh = px(2), px(4.5)
-    local b = math.max(1, px(1.5))
-    local r = px(2.5)
-    local inner_pad = math.max(1, px(1.5))
+    local bw, bh, nw, nh, b, r, inner_pad = self:_dims()
     self.dimen = Geom:new{ x = x, y = y, w = bw + nw, h = bh }
     local outline_col = self.fg or INK.black
     Theme.strokeRounded(bb, x, y, bw, bh, b, outline_col, r)
@@ -972,7 +1011,7 @@ function BatteryIcon:paintTo(bb, x, y)
     if fill_w > 0 then
         local fill_col = self.charging and (self.charging_col or outline_col) or outline_col
         Theme.fillRounded(bb, x + b + inner_pad, y + b + inner_pad, fill_w, fh, fill_col, math.min(px(1), math.floor(fh / 2)))
-        if self.charging and fill_w >= px(6) then
+        if self.charging and fill_w >= 4 then
             Theme.fillRect(bb, x + b + inner_pad + math.floor(fill_w / 2), y + b + inner_pad + 1,
                 math.max(1, Theme.hair()), math.max(1, fh - 2), INK.white)
         end

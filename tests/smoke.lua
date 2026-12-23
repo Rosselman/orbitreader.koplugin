@@ -2419,6 +2419,303 @@ test("Footer: colour accent on colour screens, ticks cached per ToC", function()
     Footer.disable(ui)
 end)
 
+local function makeFullFooter(settings_override)
+    local ProgressWidget = Widget:extend{}
+    function ProgressWidget:paintTo() rec("stockbarpaint") end
+
+    local ReaderFooter = Widget:extend{}
+    ReaderFooter.textGeneratorMap = {
+        page_progress = function(f) return string.format("%d / %d", f.pageno, f.pages) end,
+        pages_left = function() return "⇒ 12" end,
+        percentage = function(f) return string.format("⤠ %d%%", math.floor(f.pageno / f.pages * 100)) end,
+        time = function() return "⌚ 12:43" end,
+        battery = function() return "🔋 82%" end,
+        book_title = function() return "A Very Long Book Title That Would Otherwise Push Status Off Screen Completely" end,
+        book_chapter = function() return "Chapter One: The Beginning" end,
+        wifi_status = function() return "" end,
+        dynamic_filler = function() return nil, true, true end,
+        empty = function() return "" end,
+    }
+    function ReaderFooter:updateFooterContainer()
+        rec("full_ufc")
+        self.footer_text.fgcolor = BB.COLOR_BLACK
+    end
+    function ReaderFooter:updateFooterText(force)
+        rec("stock_uft", force)
+        self.footer_text.text = "STOCK_TEXT"
+    end
+    function ReaderFooter:onUpdateFooter(force)
+        rec("onUpdateFooter", force)
+        self:updateFooterText(force)
+    end
+    function ReaderFooter:onTocReset() rec("footer_tocreset") end
+    function ReaderFooter:refreshFooter() rec("refreshFooter") end
+    function ReaderFooter:getHeight() return self.height + self.bottom_padding end
+
+    local st = {
+        all_at_once = true,
+        disable_progress_bar = false,
+        progress_bar_position = "above",
+        progress_style_thin = false,
+        toc_markers = true,
+        chapter_progress_bar = false,
+        progress_margin_width = 10,
+        progress_bar_min_width_pct = 20,
+        battery_hide_threshold = 100,
+        text_font_size = 14,
+        text_font_bold = false,
+        text_font_face = "./fonts/noto/NotoSans-Regular.ttf",
+        items_separator = "bar",
+        item_prefix = "icons",
+        align = "center",
+        book_title_max_width_pct = 40,
+        page_progress = true,
+        pages_left = true,
+        dynamic_filler = true,
+        battery = true,
+        time = true,
+        order = {
+            [0] = "off",
+            [1] = "page_progress",
+            [2] = "pages_left",
+            [3] = "dynamic_filler",
+            [4] = "battery",
+            [5] = "time",
+        },
+    }
+    for k, v in pairs(settings_override or {}) do st[k] = v end
+
+    local mode_index = {}
+    for i = 0, #st.order do mode_index[i] = st.order[i] end
+
+    local footer_text = TextWidget:new{ text = "STOCK", face = { file = "NotoSans-Regular.ttf", size = 14 } }
+    local pb = ProgressWidget:new{ width = 900, height = 14, margin_h = 3, percentage = 0.5, tick_width = 2 }
+    local hg = HorizontalGroup:new{ align = "center" }
+    local tc = { dimen = Geom:new{ w = 900, h = 30 }, [1] = footer_text }
+    local footer = ReaderFooter:new{
+        height = 30, bottom_padding = 2, horizontal_margin = 10,
+        _saved_screen_width = 1072, _saved_screen_height = 1448,
+        pages = 200, pageno = 10, mode = 1, mode_index = mode_index,
+        has_no_mode = false,
+        settings = st,
+        footer_text_face = { file = "NotoSans-Regular.ttf", size = 14 },
+        footer_text = footer_text,
+        progress_bar = pb,
+        text_container = tc,
+        horizontal_group = hg,
+        footer_content = { dimen = Geom:new{ x = 0, y = 1416, w = 1072, h = 32 } },
+    }
+    return footer, ProgressWidget
+end
+
+test("Footer: all_at_once with Dynamic filler, adjacent battery+time cluster, no emoji/pipes, height invariant", function()
+    reset()
+    local ui = makeUI()
+    local footer = makeFullFooter()
+    ui.view.footer = footer
+    footer.view = ui.view
+    footer.ui = ui
+    local h0 = footer:getHeight()
+    local plugin = newPlugin(ui)
+
+    -- Default is enabled in v1.0.x!
+    eq(plugin:getSetting("custom_footer"), true, "custom_footer enabled by default")
+    plugin:onReaderReady()
+    truthy(Footer.isEnabled(ui))
+    eq(footer:getHeight(), h0, "height strictly invariant after enable")
+
+    local row = footer.text_container[1]
+    truthy(row ~= nil and row ~= footer.footer_text, "custom BookOrbit row widget mounted")
+    clearLog()
+    local bb = newBB()
+    row:getSize()
+    row:paintTo(bb, 0, 1416)
+
+    -- Inspect painted text draws.
+    local texts = {}
+    for _, e in ipairs(log) do
+        if e.kind == "text" then table.insert(texts, { text = e[1], col = e[2], bold = e[3] }) end
+    end
+    local joined = ""
+    local saw_pct, saw_clock, saw_pages_left = false, false, false
+    for _, t in ipairs(texts) do
+        joined = joined .. t.text
+        truthy(not t.text:find("|", 1, true), "no pipe separator: " .. t.text)
+        truthy(not t.text:find("🔋", 1, true), "no battery emoji")
+        truthy(not t.text:find("🕓", 1, true), "no clock emoji")
+        truthy(not t.text:find("⌚", 1, true), "no watch emoji")
+        truthy(not t.text:find("⇒", 1, true), "no stock arrow prefix")
+        if t.text == "82%" then
+            eq(t.col, Theme.INK.g4, "battery % muted INK.g4")
+            eq(t.bold, false, "battery % regular weight")
+            saw_pct = true
+        elseif t.text == "12:43" then
+            eq(t.col, Theme.INK.black, "clock primary ink")
+            eq(t.bold, true, "clock bold")
+            saw_clock = true
+        elseif t.text == "12" then
+            saw_pages_left = true
+        end
+    end
+    truthy(saw_pct, "battery % rendered")
+    truthy(saw_clock, "clock rendered")
+    truthy(saw_pages_left, "pages_left stripped cleanly to 12")
+    truthy(joined:find(" · ", 1, true), "bar separator replaced with middle dot")
+    -- Adjacent battery+time must NOT have a separator between "82%" and "12:43".
+    truthy(joined:find("82%12:43", 1, true), "no separator between adjacent battery and time")
+    -- Dynamic filler spans the available width.
+    truthy(row:getSize().w >= 900, "dynamic filler stretches row to available width")
+
+    -- Reversed adjacent order [time, battery] also omits separator.
+    footer.settings.order = { [0] = "off", [1] = "page_progress", [2] = "dynamic_filler", [3] = "time", [4] = "battery" }
+    footer.mode_index = { [0] = "off", [1] = "page_progress", [2] = "dynamic_filler", [3] = "time", [4] = "battery" }
+    footer:onUpdateFooter(true)
+    clearLog()
+    footer.text_container[1]:paintTo(newBB(), 0, 1416)
+    local joined_rev = ""
+    for _, e in ipairs(log) do if e.kind == "text" then joined_rev = joined_rev .. e[1] end end
+    truthy(joined_rev:find("12:4382%", 1, true), "no separator between adjacent time and battery")
+
+    -- Right-only filler [dynamic_filler, battery, time] stays stretched right.
+    footer.settings.order = { [0] = "off", [1] = "dynamic_filler", [2] = "battery", [3] = "time" }
+    footer.mode_index = { [0] = "off", [1] = "dynamic_filler", [2] = "battery", [3] = "time" }
+    footer:onUpdateFooter(true)
+    truthy(footer.text_container[1]:getSize().w >= 900, "leading filler preserves right-aligned width")
+
+    -- Battery hide threshold respected in all_at_once.
+    footer.settings.battery_hide_threshold = 50
+    footer:onUpdateFooter(true)
+    clearLog()
+    footer.text_container[1]:paintTo(newBB(), 0, 1416)
+    for _, e in ipairs(log) do
+        if e.kind == "text" then truthy(e[1] ~= "82%", "battery hidden above threshold") end
+    end
+
+    -- Clean detach restores stock widget, methods, and exact height.
+    eq(footer:getHeight(), h0, "height unchanged before disable")
+    Footer.disable(ui)
+    eq(footer.text_container[1], footer.footer_text, "stock footer_text restored")
+    eq(rawget(footer.progress_bar, "paintTo"), nil)
+    eq(rawget(footer, "updateFooterText"), nil)
+    eq(rawget(footer, "updateFooterContainer"), nil)
+    eq(rawget(footer, "onTocReset"), nil)
+    eq(footer:getHeight(), h0, "height unchanged after disable")
+    eq(gsettings_writes, 0)
+end)
+
+test("Footer: single-item tap-cycle, long title truncation, custom font & Night Mode", function()
+    reset()
+    local ui = makeUI()
+    local footer = makeFullFooter({
+        all_at_once = false,
+        item_prefix = "icons",
+    })
+    ui.view.footer = footer
+    footer.view = ui.view
+    footer.ui = ui
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+
+    -- Mode 1: page_progress
+    footer.mode = 1
+    footer:onUpdateFooter(true)
+    clearLog()
+    footer.text_container[1]:paintTo(newBB(), 0, 1416)
+    truthy(count("text", function(e) return e[1] == "10 / 200" end) == 1)
+
+    -- Mode 4: battery
+    footer.mode = 4
+    footer:onUpdateFooter(true)
+    clearLog()
+    footer.text_container[1]:paintTo(newBB(), 0, 1416)
+    truthy(count("text", function(e) return e[1] == "82%" end) == 1)
+
+    -- Mode 5: time (bold, no clock glyph)
+    footer.mode = 5
+    footer:onUpdateFooter(true)
+    clearLog()
+    footer.text_container[1]:paintTo(newBB(), 0, 1416)
+    truthy(count("text", function(e) return e[1] == "12:43" and e[3] == true end) == 1)
+
+    -- Overflow protection with long book_title keeps battery+time inside max_w.
+    footer.settings.all_at_once = true
+    footer.settings.book_title = true
+    footer.settings.order = { [0] = "off", [1] = "book_title", [2] = "dynamic_filler", [3] = "battery", [4] = "time" }
+    footer.mode_index = { [0] = "off", [1] = "book_title", [2] = "dynamic_filler", [3] = "battery", [4] = "time" }
+    footer:onUpdateFooter(true)
+    truthy(footer.text_container[1]:getSize().w <= 1072, "row fits inside screen width with long title")
+
+    -- Custom non-NotoSans font preserved; default NotoSans uses UI NotoSans.
+    footer.settings.text_font_face = "./fonts/Literata-Regular.ttf"
+    footer.footer_text_face = { file = "Literata-Regular.ttf", size = 15 }
+    local row_custom = Footer.buildRow(footer, { plugin = plugin }, 900)
+    truthy(row_custom ~= nil, "custom font row built")
+
+    -- Night Mode does NOT double-invert INK.black / INK.g4.
+    G_reader_settings.data.night_mode = true
+    footer:onUpdateFooter(true)
+    clearLog()
+    footer.text_container[1]:paintTo(newBB(), 0, 1416)
+    truthy(count("text", function(e) return e[1] == "12:43" and e[2] == Theme.INK.black and e[3] == true end) == 1,
+        "clock keeps INK.black for single-pass Night Mode inversion")
+    Footer.disable(ui)
+end)
+
+test("Footer: instance-only progress_bar (thick pill + inverted ticks vs thin hairline)", function()
+    reset()
+    local ui = makeUI()
+    local footer, ProgressWidget = makeFullFooter({
+        progress_style_thin = false,
+        toc_markers = true,
+        chapter_progress_bar = false,
+    })
+    ui.view.footer = footer
+    footer.view = ui.view
+    footer.ui = ui
+    -- A separate ProgressWidget instance anywhere else in KOReader must stay unpatched!
+    local other_bar = ProgressWidget:new{ width = 300, height = 10, percentage = 0.3 }
+    local plugin = newPlugin(ui)
+    plugin:onReaderReady()
+
+    eq(rawget(other_bar, "paintTo"), nil, "other ProgressWidget untouched")
+    clearLog()
+    other_bar:paintTo(newBB(), 0, 0)
+    eq(count("stockbarpaint"), 1, "other bar uses stock paintTo")
+
+    -- Record colors painted by our thick pill bar (ticks at 0.2/0.4/0.6/0.8 against 0.5 fill).
+    local rects, rounded = {}, {}
+    local probe_bb = newBB()
+    function probe_bb:paintRect(x, y, w, h, c) table.insert(rects, { x = x, y = y, w = w, h = h, c = c }) end
+    function probe_bb:paintRoundedRect(x, y, w, h, c, r) table.insert(rounded, { x = x, y = y, w = w, h = h, c = c, r = r }) end
+    ui.toc.getTocTicksFlattened = function() return { 40, 120 } end -- 0.2 (filled), 0.6 (unfilled)
+    footer.progress_bar.percentage = 0.5
+    footer.progress_bar:paintTo(probe_bb, 0, 1400)
+    truthy(#rounded >= 3, "thick pill draws border + track + fill rounded rects")
+    local saw_white_tick, saw_black_tick = false, false
+    for _, r in ipairs(rects) do
+        if r.c == BB.COLOR_WHITE then saw_white_tick = true end
+        if r.c == BB.COLOR_BLACK then saw_black_tick = true end
+    end
+    truthy(saw_white_tick, "filled-region tick inverted white")
+    truthy(saw_black_tick, "unfilled-region tick black")
+
+    -- Thin hairline bar uses flat paintRect (zero rounded rects).
+    footer.settings.progress_style_thin = true
+    footer.progress_bar.height = 3
+    rects, rounded = {}, {}
+    footer.progress_bar:paintTo(probe_bb, 0, 1445)
+    eq(#rounded, 0, "thin hairline bar draws flat rects only")
+    truthy(#rects >= 4, "thin hairline draws track + fill + ticks")
+
+    -- toc_markers = false omits ticks.
+    footer.settings.toc_markers = false
+    rects = {}
+    footer.progress_bar:paintTo(probe_bb, 0, 1445)
+    eq(#rects, 2, "only track + fill when toc_markers is false")
+
+    Footer.disable(ui)
+end)
+
 -- ------------------------------------------------------------- Phase 3B
 local OrbitHighlight = require("orbit_highlight")
 local OrbitDict = require("orbit_dict")

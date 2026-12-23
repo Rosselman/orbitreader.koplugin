@@ -63,7 +63,7 @@ local DEFAULTS = {
     tap_zone = "center",      -- center | wide | top
     card_style = "outline",   -- outline | soft
     config_sheet = true,      -- replace the stock bottom ConfigDialog
-    custom_footer = false,    -- restyle the persistent reading footer
+    custom_footer = true,     -- restyle the persistent reading footer
     highlight_menu = true,    -- replace text-selection & highlight popups
     dict_sheet = true,        -- replace dictionary & Wikipedia popups
     toc_sheet = true,         -- replace Table of Contents with BookOrbit sheet
@@ -1046,8 +1046,8 @@ function OrbitReader:addToMainMenu(menu_items)
             toggle("config_sheet", _("BookOrbit-style bottom settings sheet"),
                 _("Replaces KOReader's bottom configuration strip with a tabbed BookOrbit-style sheet. Turn off to get the stock panel back."),
                 function() return plugin.ui.config ~= nil and loadModule("orbit_configsheet") ~= nil end),
-            toggle("custom_footer", _("BookOrbit-style reading footer"),
-                _("Restyles KOReader's status bar progress into a BookOrbit track with chapter ticks. The footer keeps its height, so the page layout does not change."),
+            toggle("custom_footer", _("Style reader status bar"),
+                _("Restyles KOReader's reading status bar with the BookOrbit battery/clock cluster, clean separators, and a pill progress bar with chapter ticks. The footer keeps its exact height, so the page layout does not change."),
                 function() return loadModule("orbit_footer") ~= nil end),
             toggle("highlight_menu", _("Selection & highlight card"),
                 _("Replaces KOReader's text-selection and highlight popups with a BookOrbit-style floating card with 1-tap colors, styles, and actions. Turn off to restore stock popups."),
