@@ -64,6 +64,12 @@ local DEFAULTS = {
     card_style = "outline",   -- outline | soft
     config_sheet = true,      -- replace the stock bottom ConfigDialog
     custom_footer = true,     -- restyle the persistent reading footer
+    footer_item_icons = true, -- show crisp pure-Blitbuffer mini-icons on footer items
+    footer_position = "bottom", -- bottom | top | both
+    top_bar_left = "author_title", -- author_title | book_title | chapter_title | title_chapter | none
+    top_bar_right_status = true,   -- battery + bold clock on dual top bar
+    top_bar_divider = false,       -- optional 1px hairline under top bar
+    dedup_bottom_status = true,    -- hide battery & clock on bottom bar when shown on top
     highlight_menu = true,    -- replace text-selection & highlight popups
     dict_sheet = true,        -- replace dictionary & Wikipedia popups
     toc_sheet = true,         -- replace Table of Contents with BookOrbit sheet
@@ -1046,9 +1052,59 @@ function OrbitReader:addToMainMenu(menu_items)
             toggle("config_sheet", _("BookOrbit-style bottom settings sheet"),
                 _("Replaces KOReader's bottom configuration strip with a tabbed BookOrbit-style sheet. Turn off to get the stock panel back."),
                 function() return plugin.ui.config ~= nil and loadModule("orbit_configsheet") ~= nil end),
-            toggle("custom_footer", _("Style reader status bar"),
-                _("Restyles KOReader's reading status bar with the BookOrbit battery/clock cluster, clean separators, and a pill progress bar with chapter ticks. The footer keeps its exact height, so the page layout does not change."),
-                function() return loadModule("orbit_footer") ~= nil end),
+            {
+                text = _("Reader status bar"),
+                sub_item_table = {
+                    toggle("custom_footer", _("Style reader status bar"),
+                        _("Restyles KOReader's reading status bar with the BookOrbit battery/clock cluster, clean separators, and a pill progress bar with chapter ticks. The footer keeps its exact height, so the page layout does not change."),
+                        function() return loadModule("orbit_footer") ~= nil end),
+                    toggle("footer_item_icons", _("Show status bar icons"),
+                        _("Shows crisp monochrome BookOrbit mini-icons beside chapter progress, time left, frontlight, Wi-Fi, RAM, and bookmark count items."),
+                        function() return plugin:getSetting("custom_footer") == true end),
+                    {
+                        text = _("Position"),
+                        enabled_func = function() return plugin:getSetting("custom_footer") == true end,
+                        sub_item_table = {
+                            radio("footer_position", "bottom", _("Bottom")),
+                            radio("footer_position", "top", _("Top")),
+                            radio("footer_position", "both", _("Top & Bottom")),
+                        },
+                    },
+                    {
+                        text = _("Top bar left content"),
+                        enabled_func = function()
+                            return plugin:getSetting("custom_footer") == true
+                                and plugin:getSetting("footer_position") == "both"
+                        end,
+                        sub_item_table = {
+                            radio("top_bar_left", "author_title", _("Author · Book Title")),
+                            radio("top_bar_left", "book_title", _("Book Title")),
+                            radio("top_bar_left", "chapter_title", _("Chapter Title")),
+                            radio("top_bar_left", "title_chapter", _("Book Title · Chapter")),
+                            radio("top_bar_left", "none", _("None")),
+                        },
+                    },
+                    toggle("top_bar_right_status", _("Show battery & clock on top"),
+                        _("Displays the BookOrbit battery bar and bold clock on the right side of the dual top bar."),
+                        function()
+                            return plugin:getSetting("custom_footer") == true
+                                and plugin:getSetting("footer_position") == "both"
+                        end),
+                    toggle("dedup_bottom_status", _("Hide duplicate battery & clock on bottom"),
+                        _("Omits battery and clock from the bottom bar when they are already shown on the dual top bar."),
+                        function()
+                            return plugin:getSetting("custom_footer") == true
+                                and plugin:getSetting("footer_position") == "both"
+                                and plugin:getSetting("top_bar_right_status") == true
+                        end),
+                    toggle("top_bar_divider", _("Top bar hairline divider"),
+                        _("Draws a subtle 1 px hairline under the top status bar."),
+                        function()
+                            return plugin:getSetting("custom_footer") == true
+                                and plugin:getSetting("footer_position") ~= "bottom"
+                        end),
+                },
+            },
             toggle("highlight_menu", _("Selection & highlight card"),
                 _("Replaces KOReader's text-selection and highlight popups with a BookOrbit-style floating card with 1-tap colors, styles, and actions. Turn off to restore stock popups."),
                 function() return plugin.ui.highlight ~= nil and loadModule("orbit_highlight") ~= nil end),
@@ -1099,7 +1155,9 @@ function OrbitReader:onSettingChanged(key)
         self:applyFrontlightHook()
     elseif key == "client_mode" then
         self:applyStatusHook()
-    elseif key == "custom_footer" then
+    elseif key == "custom_footer" or key == "footer_item_icons" or key == "footer_position"
+        or key == "top_bar_left" or key == "top_bar_right_status" or key == "top_bar_divider"
+        or key == "dedup_bottom_status" then
         self:applyFooterHook()
     elseif key == "highlight_menu" then
         self:applyHighlightHook()

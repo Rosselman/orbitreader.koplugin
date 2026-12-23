@@ -2716,6 +2716,188 @@ test("Footer: instance-only progress_bar (thick pill + inverted ticks vs thin ha
     Footer.disable(ui)
 end)
 
+test("Theme.StatusIcon: all 9 monochrome mini-icons render & footer_item_icons toggle works", function()
+    reset()
+    local kinds = {
+        "chapter_progress", "pages_left", "time_left", "chapter_time_left",
+        "frontlight", "frontlight_warmth", "wifi", "mem_usage", "bookmark_count",
+    }
+    for _, kind in ipairs(kinds) do
+        local drawn = 0
+        local probe_bb = newBB()
+        function probe_bb:paintRect() drawn = drawn + 1 end
+        function probe_bb:paintRoundedRect() drawn = drawn + 1 end
+        function probe_bb:paintBorder() drawn = drawn + 1 end
+        local icon = Theme.StatusIcon:new{ kind = kind, height = 11, fg = Theme.INK.g3 }
+        local s = icon:getSize()
+        truthy(s.w > 0 and s.h > 0, kind .. " size > 0")
+        icon:paintTo(probe_bb, 10, 20)
+        truthy(drawn > 0, kind .. " drew geometry")
+        truthy(icon.dimen and icon.dimen.x == 10 and icon.dimen.y == 20, kind .. " recorded dimen")
+    end
+
+    -- Verify STATUS_ICON_MAP covers the right items and omits time/page_progress/percentage.
+    eq(Footer.STATUS_ICON_MAP.pages_left, "chapter_progress")
+    eq(Footer.STATUS_ICON_MAP.pages_left_book, "pages_left")
+    eq(Footer.STATUS_ICON_MAP.book_time_to_read, "time_left")
+    eq(Footer.STATUS_ICON_MAP.chapter_time_to_read, "chapter_time_left")
+    eq(Footer.STATUS_ICON_MAP.frontlight, "frontlight")
+    eq(Footer.STATUS_ICON_MAP.frontlight_warmth, "frontlight_warmth")
+    eq(Footer.STATUS_ICON_MAP.wifi_status, "wifi")
+    eq(Footer.STATUS_ICON_MAP.mem_usage, "mem_usage")
+    eq(Footer.STATUS_ICON_MAP.bookmark_count, "bookmark_count")
+    eq(Footer.STATUS_ICON_MAP.time, nil)
+    eq(Footer.STATUS_ICON_MAP.page_progress, nil)
+    eq(Footer.STATUS_ICON_MAP.percentage, nil)
+    eq(Footer.STATUS_ICON_MAP.battery, nil)
+
+    -- Compare painted draw counts with footer_item_icons = true vs false.
+    local ui = makeUI()
+    local footer = makeFullFooter({
+        page_progress = true,
+        pages_left = true,
+        dynamic_filler = false,
+        battery = false,
+        time = false,
+    })
+    ui.view.footer = footer
+    footer.view = ui.view
+    footer.ui = ui
+    local plugin = newPlugin(ui)
+    plugin:setSetting("footer_item_icons", true)
+    plugin:onReaderReady()
+    local draws_on = 0
+    local bb_on = newBB()
+    function bb_on:paintRect() draws_on = draws_on + 1 end
+    footer.text_container[1]:paintTo(bb_on, 0, 1416)
+    truthy(draws_on > 0, "pages_left draws StatusIcon when footer_item_icons = true")
+
+    plugin:setSetting("footer_item_icons", false)
+    plugin:onSettingChanged("footer_item_icons")
+    local draws_off = 0
+    local bb_off = newBB()
+    function bb_off:paintRect() draws_off = draws_off + 1 end
+    footer.text_container[1]:paintTo(bb_off, 0, 1416)
+    eq(draws_off, 0, "no StatusIcon drawn when footer_item_icons = false")
+    Footer.disable(ui)
+end)
+
+test("Footer: Bottom, Top, and Dual (both) bar placement + dedup_bottom_status + clean detach", function()
+    reset()
+    local ReaderView = Widget:extend{}
+    function ReaderView:paintTo(bb, x, y)
+        rec("view_paint", self.footer_visible)
+        if self.footer_visible then
+            rec("bottom_footer_painted")
+            if self.footer and self.footer.text_container and self.footer.text_container[1] then
+                self.footer.text_container[1]:paintTo(bb, x or 0, 1416)
+            end
+        end
+    end
+
+    local ui = makeUI()
+    ui.doc_props = { authors = "Frank Herbert", display_title = "Dune" }
+    ui.toc.getTocTitleByPage = function() return "Chapter 1" end
+    local footer = makeFullFooter({
+        all_at_once = true,
+        page_progress = true,
+        pages_left = true,
+        dynamic_filler = true,
+        battery = true,
+        time = true,
+    })
+    local view = ReaderView:new{ footer = footer, footer_visible = true, dialog = ui }
+    local other_view = ReaderView:new{ footer_visible = true }
+    ui.view = view
+    footer.view = view
+    footer.ui = ui
+
+    local plugin = newPlugin(ui)
+    -- Mode 1: Bottom (default)
+    plugin:setSetting("footer_position", "bottom")
+    plugin:onReaderReady()
+    eq(rawget(other_view, "paintTo"), nil, "other ReaderView class/instance untouched")
+    clearLog()
+    view:paintTo(newBB(), 0, 0)
+    eq(count("bottom_footer_painted"), 1, "bottom footer painted in bottom mode")
+    eq(Footer.getLastTopRect(ui), nil, "no top bar in bottom mode")
+
+    -- Mode 2: Top (bottom suppressed during paintTo, footer_visible preserved, painted at y = 0)
+    plugin:setSetting("footer_position", "top")
+    plugin:setSetting("top_bar_divider", true)
+    plugin:onSettingChanged("footer_position")
+    clearLog()
+    local bb_top = newBB()
+    local top_rects = {}
+    function bb_top:paintRect(x, y, w, h, c) table.insert(top_rects, { x = x, y = y, w = w, h = h, c = c }) end
+    view:paintTo(bb_top, 0, 0)
+    eq(count("bottom_footer_painted"), 0, "bottom footer suppressed in top mode")
+    eq(view.footer_visible, true, "footer_visible preserved outside paintTo")
+    local tr = Footer.getLastTopRect(ui)
+    truthy(tr ~= nil and tr.y == 0 and tr.w == 1072, "top bar painted flush at y = 0")
+    local saw_divider = false
+    for _, r in ipairs(top_rects) do
+        if r.y == tr.h - 1 and r.h == 1 and r.c == Theme.INK.g2 then saw_divider = true end
+    end
+    truthy(saw_divider, "1px INK.g2 hairline divider painted when top_bar_divider = true")
+
+    -- Mode 3: Both (Dual) with dedup_bottom_status = true
+    plugin:setSetting("footer_position", "both")
+    plugin:setSetting("top_bar_left", "author_title")
+    plugin:setSetting("top_bar_right_status", true)
+    plugin:setSetting("dedup_bottom_status", true)
+    plugin:onSettingChanged("footer_position")
+    clearLog()
+    view:paintTo(newBB(), 0, 0)
+    eq(count("bottom_footer_painted"), 1, "bottom footer painted in dual mode")
+    local tr2 = Footer.getLastTopRect(ui)
+    truthy(tr2 ~= nil and tr2.y == 0 and tr2.w == 1072, "top bar painted flush at y = 0 in dual mode")
+    local texts = {}
+    for _, e in ipairs(log) do if e.kind == "text" then table.insert(texts, e[1]) end end
+    local joined = table.concat(texts, "||")
+    truthy(joined:find("Frank Herbert · Dune", 1, true), "top bar renders Author · Book Title")
+    -- Bottom bar must omit battery/time (appear ONLY once, from top bar!).
+    eq(count("text", function(e) return e[1] == "82%" end), 1, "battery deduplicated to top bar only")
+    eq(count("text", function(e) return e[1] == "12:43" end), 1, "clock deduplicated to top bar only")
+    eq(count("text", function(e) return e[1] == "10 / 200" end), 1, "bottom bar keeps page_progress")
+    eq(count("text", function(e) return e[1] == "12" end), 1, "bottom bar keeps pages_left")
+
+    -- Test top_bar_left presets: book_title, chapter_title, title_chapter, none
+    for _, preset in ipairs({
+        { mode = "book_title", expect = "Dune" },
+        { mode = "chapter_title", expect = "Chapter 1" },
+        { mode = "title_chapter", expect = "Dune · Chapter 1" },
+        { mode = "none", expect = nil },
+    }) do
+        plugin:setSetting("top_bar_left", preset.mode)
+        clearLog()
+        view:paintTo(newBB(), 0, 0)
+        if preset.expect then
+            truthy(count("text", function(e) return e[1] == preset.expect end) == 1, "preset " .. preset.mode)
+        else
+            eq(count("text", function(e) return e[1] == "Dune" or e[1] == "Chapter 1" end), 0, "none omits left text")
+        end
+    end
+
+    -- Disabling dedup_bottom_status shows battery & clock on both bars.
+    plugin:setSetting("dedup_bottom_status", false)
+    plugin:onSettingChanged("dedup_bottom_status")
+    clearLog()
+    view:paintTo(newBB(), 0, 0)
+    eq(count("text", function(e) return e[1] == "82%" end), 2, "battery shown on both bars when dedup off")
+    eq(count("text", function(e) return e[1] == "12:43" end), 2, "clock shown on both bars when dedup off")
+
+    -- Clean detach restores ReaderView.paintTo and all ReaderFooter slots.
+    Footer.disable(ui)
+    eq(rawget(view, "paintTo"), nil, "ReaderView.paintTo restored")
+    eq(rawget(footer.progress_bar, "paintTo"), nil, "progress_bar.paintTo restored")
+    eq(rawget(footer, "updateFooterText"), nil, "updateFooterText restored")
+    eq(rawget(footer, "updateFooterContainer"), nil, "updateFooterContainer restored")
+    eq(rawget(footer, "onTocReset"), nil, "onTocReset restored")
+    eq(footer.text_container[1], footer.footer_text, "stock footer_text restored")
+    eq(gsettings_writes, 0)
+end)
+
 -- ------------------------------------------------------------- Phase 3B
 local OrbitHighlight = require("orbit_highlight")
 local OrbitDict = require("orbit_dict")

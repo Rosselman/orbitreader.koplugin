@@ -1018,6 +1018,168 @@ function BatteryIcon:paintTo(bb, x, y)
     end
 end
 
+--- Pure-Blitbuffer geometric monochrome mini-icons for compact status bars.
+--- Single-pass Night Mode safe (uses INK.g3..INK.black / INK.white only).
+--- Kinds: "chapter_progress", "pages_left", "time_left", "chapter_time_left",
+---        "frontlight", "frontlight_warmth", "wifi", "mem_usage", "bookmark_count".
+local StatusIcon = Widget:extend{
+    kind = nil,
+    height = nil,
+    width = nil,
+    fg = nil,
+}
+Theme.StatusIcon = StatusIcon
+
+function StatusIcon:_dims()
+    local h = math.max(9, math.floor((self.height or px(11)) + 0.5))
+    local w = self.width
+    if not w then
+        if self.kind == "chapter_progress" then
+            w = math.floor(h * 1.18 + 0.5)
+        elseif self.kind == "wifi" then
+            w = math.floor(h * 1.15 + 0.5)
+        elseif self.kind == "bookmark_count" then
+            w = math.max(7, math.floor(h * 0.78 + 0.5))
+        else
+            w = h
+        end
+    end
+    local s = math.max(1, math.floor(h / 10 + 0.5))
+    return w, h, s
+end
+
+function StatusIcon:getSize()
+    local w, h = self:_dims()
+    return Geom:new{ w = w, h = h }
+end
+
+function StatusIcon:paintTo(bb, x, y)
+    local w, h, s = self:_dims()
+    self.dimen = Geom:new{ x = x, y = y, w = w, h = h }
+    local c = self.fg or INK.g3
+    local k = self.kind
+    local mid_x = x + math.floor(w / 2)
+    local mid_y = y + math.floor(h / 2)
+
+    if k == "chapter_progress" then
+        -- Right arrow leading into vertical chapter-end bar (→|).
+        local bar_x = x + w - s
+        Theme.fillRect(bb, bar_x, y + s, s, math.max(1, h - 2 * s), c)
+        local arrow_end = bar_x - math.max(1, s)
+        Theme.fillRect(bb, x, mid_y - math.floor(s / 2), math.max(1, arrow_end - x), s, c)
+        -- Arrowhead chevrons
+        local wing = math.max(2, math.floor(h * 0.25))
+        for i = 1, wing do
+            Theme.fillRect(bb, arrow_end - i, mid_y - i, s, s, c)
+            Theme.fillRect(bb, arrow_end - i, mid_y + i - math.max(0, s - 1), s, s, c)
+        end
+    elseif k == "pages_left" then
+        -- Minimal stacked page corner outline.
+        local pw = math.max(5, w - 2 * s)
+        local ph = math.max(6, h - 2 * s)
+        Theme.fillRect(bb, x, y, pw, s, c)
+        Theme.fillRect(bb, x, y, s, ph, c)
+        Theme.fillRect(bb, x + pw - s, y, s, ph, c)
+        Theme.fillRect(bb, x, y + ph - s, pw, s, c)
+        -- Back stacked sheet edge (bottom-right offset).
+        Theme.fillRect(bb, x + 2 * s, y + ph + s - 1, pw, s, c)
+        Theme.fillRect(bb, x + pw + s - 1, y + 2 * s, s, ph, c)
+        -- Short inner text line hint.
+        Theme.fillRect(bb, x + 2 * s, y + math.floor(ph * 0.42), math.max(2, pw - 4 * s), s, c)
+    elseif k == "time_left" then
+        -- Geometric hourglass.
+        local pad = 1
+        local iw = math.max(5, w - 2 * pad)
+        Theme.fillRect(bb, x + pad, y, iw, s, c)
+        Theme.fillRect(bb, x + pad, y + h - s, iw, s, c)
+        local steps = math.max(2, math.floor((h - 2 * s) / 2))
+        for i = 0, steps - 1 do
+            local inset = math.floor(i * (iw - s) / (2 * math.max(1, steps)))
+            local row_w = math.max(s, iw - 2 * inset)
+            Theme.fillRect(bb, x + pad + inset, y + s + i, row_w, 1, c)
+            Theme.fillRect(bb, x + pad + inset, y + h - s - 1 - i, row_w, 1, c)
+        end
+    elseif k == "chapter_time_left" then
+        -- Minimal stopwatch (crown + round dial + L-hand).
+        local crown_w = math.max(3, math.floor(w * 0.36))
+        Theme.fillRect(bb, mid_x - math.floor(crown_w / 2), y, crown_w, s, c)
+        local dy = y + s + 1
+        local dh = math.max(5, h - s - 1)
+        local dr = math.floor(math.min(w, dh) / 2)
+        Theme.strokeRounded(bb, mid_x - dr, dy, 2 * dr, dh, s, c, dr)
+        -- Hands: vertical up + short horizontal right.
+        Theme.fillRect(bb, mid_x, dy + math.floor(dh * 0.25), s, math.max(2, math.floor(dh * 0.28)), c)
+        Theme.fillRect(bb, mid_x, dy + math.floor(dh * 0.5), math.max(2, math.floor(dr * 0.52)), s, c)
+    elseif k == "frontlight" then
+        -- Minimal sun: center dot + 4 cardinal + 4 tiny diagonal rays.
+        local d = math.max(3, math.floor(math.min(w, h) * 0.38))
+        local r = math.floor(d / 2)
+        Theme.fillRounded(bb, mid_x - r, mid_y - r, d, d, c, r)
+        local ray = math.max(1, s)
+        Theme.fillRect(bb, mid_x, y, ray, math.max(1, r), c)
+        Theme.fillRect(bb, mid_x, y + h - math.max(1, r), ray, math.max(1, r), c)
+        Theme.fillRect(bb, x, mid_y, math.max(1, r), ray, c)
+        Theme.fillRect(bb, x + w - math.max(1, r), mid_y, math.max(1, r), ray, c)
+        local off = r + 1
+        Theme.fillRect(bb, mid_x - off, mid_y - off, s, s, c)
+        Theme.fillRect(bb, mid_x + off, mid_y - off, s, s, c)
+        Theme.fillRect(bb, mid_x - off, mid_y + off, s, s, c)
+        Theme.fillRect(bb, mid_x + off, mid_y + off, s, s, c)
+    elseif k == "frontlight_warmth" then
+        -- Minimal warm bulb/crescent silhouette: rounded disk carved on top-right.
+        local d = math.max(5, math.min(w, h) - s)
+        local r = math.floor(d / 2)
+        Theme.fillRounded(bb, x + s, y + s, d, d, c, r)
+        local cut = math.max(3, math.floor(d * 0.65))
+        Theme.fillRounded(bb, x + w - cut + 1, y, cut, cut, INK.white, math.floor(cut / 2))
+    elseif k == "wifi" then
+        -- Clean 2-arc signal + bottom dot.
+        local dot = math.max(2, s + 1)
+        Theme.fillRounded(bb, mid_x - math.floor(dot / 2), y + h - dot, dot, dot, c, math.floor(dot / 2))
+        -- Inner bar-arc
+        local iw1 = math.max(4, math.floor(w * 0.52))
+        local iy1 = y + h - dot - 2 * s - 1
+        Theme.fillRect(bb, mid_x - math.floor(iw1 / 2), iy1, iw1, s, c)
+        Theme.fillRect(bb, mid_x - math.floor(iw1 / 2) - s, iy1 + s, s, s, c)
+        Theme.fillRect(bb, mid_x + math.floor(iw1 / 2), iy1 + s, s, s, c)
+        -- Outer bar-arc
+        local iw2 = math.max(6, w - 2 * s)
+        local iy2 = y + s
+        Theme.fillRect(bb, mid_x - math.floor(iw2 / 2), iy2, iw2, s, c)
+        Theme.fillRect(bb, mid_x - math.floor(iw2 / 2) - s, iy2 + s, s, s, c)
+        Theme.fillRect(bb, mid_x + math.floor(iw2 / 2), iy2 + s, s, s, c)
+    elseif k == "mem_usage" then
+        -- Minimal IC chip body + side pins.
+        local pad = math.max(1, s + 1)
+        local cw = math.max(4, w - 2 * pad)
+        local ch = math.max(4, h - 2 * pad)
+        Theme.strokeRounded(bb, x + pad, y + pad, cw, ch, s, c, 1)
+        local p1 = y + pad + math.max(1, math.floor(ch * 0.25))
+        local p2 = y + pad + math.max(2, math.floor(ch * 0.65))
+        Theme.fillRect(bb, x, p1, pad, s, c)
+        Theme.fillRect(bb, x, p2, pad, s, c)
+        Theme.fillRect(bb, x + w - pad, p1, pad, s, c)
+        Theme.fillRect(bb, x + w - pad, p2, pad, s, c)
+        local px1 = x + pad + math.max(1, math.floor(cw * 0.25))
+        local px2 = x + pad + math.max(2, math.floor(cw * 0.65))
+        Theme.fillRect(bb, px1, y, s, pad, c)
+        Theme.fillRect(bb, px2, y, s, pad, c)
+        Theme.fillRect(bb, px1, y + h - pad, s, pad, c)
+        Theme.fillRect(bb, px2, y + h - pad, s, pad, c)
+    elseif k == "bookmark_count" then
+        -- Minimal ribbon bookmark outline with V-notch bottom.
+        Theme.fillRect(bb, x, y, w, s, c)
+        Theme.fillRect(bb, x, y, s, h, c)
+        Theme.fillRect(bb, x + w - s, y, s, h, c)
+        local notch = math.max(2, math.floor(w / 2))
+        for i = 0, notch - 1 do
+            local ny = y + h - 1 - i
+            Theme.fillRect(bb, x + i, ny, s, s, c)
+            Theme.fillRect(bb, x + w - s - i, ny, s, s, c)
+        end
+    end
+end
+
 --- BookOrbit-matched header status cluster: Wi-Fi icon, horizontal battery
 --- bar + regular muted %, and bold primary-ink clock (no middle dots).
 --- opts: palette, style, show_wifi, show_battery, clock, max_w.

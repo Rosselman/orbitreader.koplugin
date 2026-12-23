@@ -1,5 +1,6 @@
 --[[--
-orbit_footer: reversible BookOrbit styling for KOReader's reading footer.
+orbit_footer: reversible BookOrbit styling for KOReader's reading footer,
+with crisp monochrome Theme.StatusIcon glyphs and Bottom / Top / Dual modes.
 
 Only instance-level shadows are used (ARCHITECTURE.md §5):
   * footer.progress_bar.paintTo: BookOrbit bordered pill track (thick mode)
@@ -8,10 +9,12 @@ Only instance-level shadows are used (ARCHITECTURE.md §5):
   * footer.updateFooterText: builds a BookOrbit widget row inside
     footer.text_container[1] honoring user item selection, order,
     Dynamic filler (0, 1, or 2), all_at_once vs tap-to-cycle, font size,
-    custom non-NotoSans font faces, and exact reserved height
+    custom non-NotoSans font faces, StatusIcon mini-icons, and exact height
   * footer.updateFooterContainer: calls the original, then re-applies our
     bar shadow and row widget / muted caption
   * footer.onTocReset: drops our tick cache, then calls the original
+  * view.paintTo (instance only): routes placement for "bottom", "top", and
+    "both" (dual) modes without registering any top-edge tap zone
 
 Nothing that feeds footer:getHeight() is touched (height, bottom_padding,
 bar margins, footer.settings / G_reader_settings), so the CRE bottom margin
@@ -51,6 +54,14 @@ end
 local function safeCall(fn, default)
     local ok, res = pcall(fn)
     if ok and res ~= nil then return res end
+    return default
+end
+
+local function setting(s, key, default)
+    if s and s.plugin and type(s.plugin.getSetting) == "function" then
+        local v = s.plugin:getSetting(key)
+        if v ~= nil then return v end
+    end
     return default
 end
 
@@ -100,9 +111,24 @@ local STOCK_PREFIX_GLYPHS = {
     "✺", "⊛", "->", "=>",
 }
 
+-- Pure-Blitbuffer mini-icon mapping for footer modes.
+-- Deliberately omits `time`, `page_progress`, and `percentage`;
+-- `battery` uses Theme.BatteryIcon.
+local STATUS_ICON_MAP = {
+    pages_left = "chapter_progress",
+    pages_left_book = "pages_left",
+    book_time_to_read = "time_left",
+    chapter_time_to_read = "chapter_time_left",
+    frontlight = "frontlight",
+    frontlight_warmth = "frontlight_warmth",
+    wifi_status = "wifi",
+    mem_usage = "mem_usage",
+    bookmark_count = "bookmark_count",
+}
+OrbitFooter.STATUS_ICON_MAP = STATUS_ICON_MAP
+
 local function stripStockPrefix(text, mode_name, item_prefix)
     local s = tostring(text or "")
-    -- Remove bidi isolate/control markers around prefixes before stripping.
     s = s:gsub("^\226\129\166", ""):gsub("\226\129\169$", "")
     if mode_name == "wifi_status" then
         if s:find("", 1, true) then return "Wi-Fi off" end
@@ -123,7 +149,6 @@ local function stripStockPrefix(text, mode_name, item_prefix)
             end
         end
     end
-    -- Strip compact/letter colon tags like "B:", "BM:", "R:", "TB:", "TC:", "L:", "LW:", "M:", "W:".
     if item_prefix == "letters" then
         s = s:gsub("^[A-Z]+:%s*", "")
     end
@@ -161,7 +186,7 @@ local function resolveFace(footer)
     return face or footer.footer_text_face or Theme.face(size, "sans"), size
 end
 
-local function readBattery(footer)
+local function readBattery(footer, ignore_threshold)
     if Device.hasBattery and not safeCall(function() return Device:hasBattery() end, true) then
         return nil, false
     end
@@ -178,7 +203,7 @@ local function readBattery(footer)
         is_charging = safeCall(function() return powerd:isAuxCharging() end, false) == true
     end
     local st = footer.settings or {}
-    if st.all_at_once and batt_lvl > (st.battery_hide_threshold or 100) then
+    if not ignore_threshold and st.all_at_once and batt_lvl > (st.battery_hide_threshold or 100) then
         return nil, false
     end
     return math.floor(Theme.clamp(batt_lvl, 0, 100) + 0.5), is_charging
@@ -218,29 +243,34 @@ local function makeTextWidget(str, face, bold, color, max_w)
     }
 end
 
-local function buildItemToken(footer, mode_name, face, font_size, p, max_w)
+local function makeBatteryToken(footer, face, font_size, p, ignore_threshold)
+    local cap, charging = readBattery(footer, ignore_threshold)
+    if cap == nil then return nil end
+    local st = footer.settings or {}
+    local font_px = (face and face.size) or (Screen.scaleBySize and Screen:scaleBySize(font_size)) or font_size
+    local max_h = (type(footer.height) == "number" and footer.height > 8) and (footer.height - 4) or 14
+    local bh = Theme.clamp(math.floor(font_px * 0.72 + 0.5), 9, math.min(14, max_h))
+    local pct_str = tostring(cap) .. "%"
+    local icon = Theme.BatteryIcon:new{
+        capacity = cap,
+        charging = charging,
+        height = bh,
+        fg = INK.black,
+        charging_col = Theme.isColor() and p.accent or INK.black,
+    }
+    local lbl = makeTextWidget(pct_str, face, st.text_font_bold == true, INK.g4)
+    local grp = hgroup({
+        icon,
+        HorizontalSpan:new{ width = math.max(2, px(3)) },
+        lbl,
+    })
+    return { kind = "battery", widget = grp, text = pct_str }
+end
+
+local function buildItemToken(footer, s, mode_name, face, font_size, p, max_w)
     local st = footer.settings or {}
     if mode_name == "battery" then
-        local cap, charging = readBattery(footer)
-        if cap == nil then return nil end
-        local font_px = (face and face.size) or (Screen.scaleBySize and Screen:scaleBySize(font_size)) or font_size
-        local max_h = (type(footer.height) == "number" and footer.height > 8) and (footer.height - 4) or 14
-        local bh = Theme.clamp(math.floor(font_px * 0.72 + 0.5), 9, math.min(14, max_h))
-        local pct_str = tostring(cap) .. "%"
-        local icon = Theme.BatteryIcon:new{
-            capacity = cap,
-            charging = charging,
-            height = bh,
-            fg = INK.black,
-            charging_col = Theme.isColor() and p.accent or INK.black,
-        }
-        local lbl = makeTextWidget(pct_str, face, st.text_font_bold == true, INK.g4)
-        local grp = hgroup({
-            icon,
-            HorizontalSpan:new{ width = math.max(2, px(3)) },
-            lbl,
-        })
-        return { kind = "battery", widget = grp, text = pct_str }
+        return makeBatteryToken(footer, face, font_size, p, false)
     elseif mode_name == "time" then
         local clock = readClock()
         local tw = makeTextWidget(clock, face, true, INK.black)
@@ -266,9 +296,25 @@ local function buildItemToken(footer, mode_name, face, font_size, p, max_w)
         item_max_w = math.max(px(40), math.floor(max_w * pct / 100))
     end
     local tw = makeTextWidget(cleaned, face, st.text_font_bold == true, INK.g4, item_max_w)
+
+    local show_icons = setting(s, "footer_item_icons", true) == true
+    local icon_kind = show_icons and STATUS_ICON_MAP[mode_name] or nil
+    local widget = tw
+    if icon_kind then
+        local font_px = (face and face.size) or (Screen.scaleBySize and Screen:scaleBySize(font_size)) or font_size
+        local max_h = (type(footer.height) == "number" and footer.height > 8) and (footer.height - 4) or 13
+        local ih = Theme.clamp(math.floor(font_px * 0.72 + 0.5), 9, math.min(13, max_h))
+        local icon_col = (mode_name == "wifi_status" and cleaned:lower():find("off", 1, true)) and INK.g8 or INK.g3
+        local icon = Theme.StatusIcon:new{ kind = icon_kind, height = ih, fg = icon_col }
+        local gap = math.max(px(3), math.floor(font_px * 0.22))
+        widget = hgroup({ icon, HorizontalSpan:new{ width = gap }, tw })
+    end
+
     return {
         kind = mode_name,
-        widget = tw,
+        widget = widget,
+        text_widget = tw,
+        icon_kind = icon_kind,
         text = cleaned,
         truncatable = truncatable,
         is_merge = is_merge == true,
@@ -327,6 +373,12 @@ function OrbitFooter.isEnabled(ui)
     return footer ~= nil and states[footer] ~= nil
 end
 
+function OrbitFooter.getLastTopRect(ui)
+    local footer = footerOf(ui)
+    local s = footer and states[footer]
+    return s and s.last_top_rect or nil
+end
+
 --- Chapter ticks as fractions of the book, cached until the ToC or the page
 --- count changes.
 function OrbitFooter.ticks(footer, s)
@@ -364,8 +416,7 @@ function OrbitFooter.paintBar(footer, bar, bb, x, y)
     if w <= 0 or h <= 0 then return end
     local s = states[footer]
     if not s then return end
-    local style = s.plugin and s.plugin.getSetting and s.plugin:getSetting("card_style") or nil
-    local p = Theme.palette(style)
+    local p = Theme.palette(setting(s, "card_style", nil))
     local st = footer.settings or {}
     local inset = math.max(0, (bar.margin_h or 0))
     local tw = w - 2 * inset
@@ -416,10 +467,17 @@ end
 
 --- Resolves active user-configured modes split into segments by dynamic_filler.
 --- Preserves exact user selection, order, and all_at_once vs tap-to-cycle mode.
-function OrbitFooter.collectSegments(footer)
+--- In dual ("both") mode with top_bar_right_status & dedup_bottom_status on,
+--- automatically omits battery & time from the bottom bar.
+function OrbitFooter.collectSegments(footer, s)
     local st = footer.settings or {}
     if not (footer.mode_index and #footer.mode_index > 0) then return nil end
     if footer.has_no_mode then return nil end
+
+    local pos = s and setting(s, "footer_position", "bottom") or "bottom"
+    local dedup = (pos == "both")
+        and (setting(s, "top_bar_right_status", true) == true)
+        and (setting(s, "dedup_bottom_status", true) == true)
 
     if not st.all_at_once then
         local m = footer.mode_index[footer.mode]
@@ -436,26 +494,23 @@ function OrbitFooter.collectSegments(footer)
                 if filler_enabled then
                     table.insert(segs, {})
                 end
-            else
+            elseif not (dedup and (m == "battery" or m == "time")) then
                 table.insert(segs[#segs], m)
             end
         end
     end
-    -- Collapse empty outer/adjacent segments (keeping up to 3: left, center, right).
     local non_empty = {}
     for _i, seg in ipairs(segs) do
         if #seg > 0 then table.insert(non_empty, seg) end
     end
     if #non_empty == 0 then return nil end
     if #non_empty > 3 then
-        -- Merge excess tail into segment 3.
         local tail = non_empty[3]
         for i = 4, #non_empty do
             for _j, m in ipairs(non_empty[i]) do table.insert(tail, m) end
         end
         return { non_empty[1], non_empty[2], tail }
     end
-    -- Preserve leading/trailing filler semantics when only 1 non-empty segment exists.
     return segs
 end
 
@@ -464,11 +519,10 @@ end
 function OrbitFooter.buildRow(footer, s, max_w)
     if not (footer and s) then return nil end
     local st = footer.settings or {}
-    local raw_segs = OrbitFooter.collectSegments(footer)
+    local raw_segs = OrbitFooter.collectSegments(footer, s)
     if not raw_segs then return nil end
 
-    local style = s.plugin and s.plugin.getSetting and s.plugin:getSetting("card_style") or nil
-    local p = Theme.palette(style)
+    local p = Theme.palette(setting(s, "card_style", nil))
     local face, font_size = resolveFace(footer)
     local sep_str = resolveSeparator(st)
     local cluster_gap = math.max(px(6), math.floor(font_size * 0.5))
@@ -478,7 +532,7 @@ function OrbitFooter.buildRow(footer, s, max_w)
     for _i, seg in ipairs(raw_segs) do
         local toks = {}
         for _j, m in ipairs(seg) do
-            local tok = buildItemToken(footer, m, face, font_size, p, max_w)
+            local tok = buildItemToken(footer, s, m, face, font_size, p, max_w)
             if tok then
                 table.insert(toks, tok)
                 has_any = true
@@ -541,13 +595,10 @@ function OrbitFooter.buildRow(footer, s, max_w)
 
     local seg_widgets = {}
     local seg_widths = {}
-    local total_content_w = 0
     for i, toks in ipairs(active_segs) do
         local sw, _ = buildSegmentWidget(toks, face, sep_str, cluster_gap)
-        local w = sw:getSize().w
         seg_widgets[i] = sw
-        seg_widths[i] = w
-        total_content_w = total_content_w + w
+        seg_widths[i] = sw:getSize().w
     end
 
     if #seg_widgets == 1 then
@@ -579,6 +630,137 @@ function OrbitFooter.buildRow(footer, s, max_w)
     return row, row:getSize().w
 end
 
+-- ---------------------------------------------------------------- top bar
+local function topLeftText(footer, s)
+    local mode = setting(s, "top_bar_left", "author_title")
+    if mode == "none" then return "" end
+    local ui = s.ui
+    local props = (ui and ui.doc_props) or {}
+    local author = tostring(props.authors or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local title = tostring(props.display_title or props.title or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local chapter = ""
+    if ui and ui.toc and type(ui.toc.getTocTitleByPage) == "function" then
+        local pageno = footer.pageno or (ui.getCurrentPage and safeCall(function() return ui:getCurrentPage() end, 1)) or 1
+        chapter = tostring(safeCall(function() return ui.toc:getTocTitleByPage(pageno) end, "") or "")
+        chapter = chapter:gsub("^%s+", ""):gsub("%s+$", "")
+    end
+
+    local function join(a, b)
+        if a ~= "" and b ~= "" then return a .. " · " .. b end
+        return a ~= "" and a or b
+    end
+
+    if mode == "author_title" then
+        return join(author, title)
+    elseif mode == "book_title" then
+        return title
+    elseif mode == "chapter_title" then
+        return chapter
+    elseif mode == "title_chapter" then
+        return join(title, chapter)
+    end
+    return ""
+end
+
+--- Paints the BookOrbit top status bar (used when footer_position == "both").
+function OrbitFooter.paintTopBar(footer, s, bb, x, y)
+    x, y = x or 0, y or 0
+    local sw = Screen:getWidth()
+    local st = footer.settings or {}
+    local p = Theme.palette(setting(s, "card_style", nil))
+    local face, font_size = resolveFace(footer)
+    local bar_h = math.max(px(24), (type(footer.height) == "number" and footer.height > 0) and footer.height or px(28))
+    local top_pad = math.max(0, tonumber(footer.bottom_padding) or 0)
+    local total_h = bar_h + top_pad
+    local p_margin = Screen.scaleBySize and Screen:scaleBySize(st.progress_margin_width or 10) or (st.progress_margin_width or 10)
+    local mx = st.disable_progress_bar and (footer.horizontal_margin or px(10)) or p_margin
+    local inner_w = math.max(px(40), sw - 2 * mx)
+
+    -- Opaque background strip (fixed-layout/PDF safety; single-pass Night Mode safe).
+    Theme.fillRect(bb, x, y, sw, total_h, INK.white)
+    if setting(s, "top_bar_divider", false) == true then
+        Theme.fillRect(bb, x, y + total_h - 1, sw, 1, INK.g2)
+    end
+
+    local right_w = 0
+    local right_grp = nil
+    if setting(s, "top_bar_right_status", true) == true then
+        local r_items = {}
+        local bat = makeBatteryToken(footer, face, font_size, p, true)
+        local cluster_gap = math.max(px(6), math.floor(font_size * 0.5))
+        if bat then
+            table.insert(r_items, bat.widget)
+            table.insert(r_items, HorizontalSpan:new{ width = cluster_gap })
+        end
+        table.insert(r_items, makeTextWidget(readClock(), face, true, INK.black))
+        right_grp = hgroup(r_items)
+        right_w = right_grp:getSize().w
+    end
+
+    local left_str = topLeftText(footer, s)
+    local left_w_max = math.max(0, inner_w - right_w - (right_w > 0 and px(12) or 0))
+    local left_tw = nil
+    if left_str ~= "" and left_w_max >= px(32) then
+        left_tw = makeTextWidget(left_str, face, false, INK.g4, left_w_max)
+        if type(left_tw.getFittedText) == "function" then
+            local ok, fitted, add_ellipsis = pcall(left_tw.getFittedText, left_tw)
+            if ok and type(fitted) == "string" and add_ellipsis then
+                local clean_fit = fitted .. "…"
+                freeWidget(left_tw)
+                left_tw = makeTextWidget(clean_fit, face, false, INK.g4, left_w_max)
+            end
+        end
+    end
+
+    if left_tw then
+        local ls = left_tw:getSize()
+        local ly = y + top_pad + math.floor((bar_h - ls.h) / 2)
+        left_tw:paintTo(bb, x + mx, ly)
+        freeWidget(left_tw)
+    end
+    if right_grp then
+        local rs = right_grp:getSize()
+        local ry = y + top_pad + math.floor((bar_h - rs.h) / 2)
+        right_grp:paintTo(bb, x + sw - mx - rs.w, ry)
+        freeWidget(right_grp)
+    end
+    s.last_top_rect = Geom:new{ x = x, y = y, w = sw, h = total_h }
+end
+
+--- Paints the styled ReaderFooter itself at the top edge ("top" mode).
+local function paintFooterAtTop(footer, s, bb, x, y)
+    x, y = x or 0, y or 0
+    local sw = Screen:getWidth()
+    local bar_h = math.max(px(24), (type(footer.height) == "number" and footer.height > 0) and footer.height or px(28))
+    local top_pad = math.max(0, tonumber(footer.bottom_padding) or 0)
+    local total_h = bar_h + top_pad
+    Theme.fillRect(bb, x, y, sw, total_h, INK.white)
+    if setting(s, "top_bar_divider", false) == true then
+        Theme.fillRect(bb, x, y + total_h - 1, sw, 1, INK.g2)
+    end
+
+    if footer.footer_content and type(footer.footer_content.paintTo) == "function" then
+        footer.footer_content:paintTo(bb, x, y + top_pad)
+    elseif footer.text_container and footer.text_container[1] and type(footer.text_container[1].paintTo) == "function" then
+        local p_margin = Screen.scaleBySize and Screen:scaleBySize((footer.settings and footer.settings.progress_margin_width) or 10) or 10
+        local mx = (footer.settings and footer.settings.disable_progress_bar) and (footer.horizontal_margin or px(10)) or p_margin
+        local rw = footer.text_container[1]
+        local rs = rw:getSize()
+        local ry = y + top_pad + math.floor((bar_h - rs.h) / 2)
+        rw:paintTo(bb, x + mx, ry)
+        if footer.progress_bar and not (footer.settings and footer.settings.disable_progress_bar)
+            and (footer.progress_bar.height or 0) > 0 then
+            footer.progress_bar:paintTo(bb, x + mx, y + total_h - (footer.progress_bar.height or 0))
+        end
+    end
+    local rect = Geom:new{ x = x, y = y, w = sw, h = total_h }
+    if footer.footer_content then
+        footer.footer_content.dimen = rect
+    end
+    s.last_top_rect = rect
+end
+
+-- ---------------------------------------------------------- lifecycle hooks
 local function clearRowWidget(footer, s)
     if s.row_widget then
         if footer.text_container and footer.text_container[1] == s.row_widget then
@@ -613,7 +795,20 @@ function OrbitFooter.applyBar(footer)
     pb.paintTo = s.paint
 end
 
---- Computes the available width inside ReaderFooter.text_container.
+function OrbitFooter.applyView(footer)
+    local s = states[footer]
+    local view = s and (footer.view or (s.ui and s.ui.view))
+    if not (s and view) then return end
+    if s.view ~= view then
+        if s.view and rawget(s.view, "paintTo") == s.view_paint then
+            s.view.paintTo = s.prev_view_paint
+        end
+        s.view = view
+        s.prev_view_paint = rawget(view, "paintTo")
+    end
+    view.paintTo = s.view_paint
+end
+
 local function availableTextWidth(footer)
     local sw = footer._saved_screen_width or Screen:getWidth()
     local st = footer.settings or {}
@@ -683,7 +878,6 @@ function OrbitFooter.updateRow(footer, s)
     end
     if footer.text_container.dimen then
         footer.text_container.dimen.w = footer.text_width
-        -- Keep reserved container height invariant!
     end
     if footer.horizontal_group and footer.horizontal_group.resetLayout then
         footer.horizontal_group:resetLayout()
@@ -696,7 +890,12 @@ function OrbitFooter.repaint(footer)
     if footer.view and footer.view.footer_visible and type(footer.pageno) == "number" then
         ok = pcall(footer.onUpdateFooter, footer, true)
     end
-    if not ok then
+    local s = states[footer]
+    local pos = s and setting(s, "footer_position", "bottom") or "bottom"
+    if pos == "top" or pos == "both" then
+        local target = (footer.view and footer.view.dialog) or Theme.rootWindow(footer.ui or (s and s.ui))
+        UIManager:setDirty(target, "ui")
+    elseif not ok then
         local d = footer.footer_content and footer.footer_content.dimen
         if d and footer.view and footer.view.footer_visible then
             UIManager:setDirty(footer.view.dialog or Theme.rootWindow(footer.ui), "ui", d)
@@ -713,11 +912,14 @@ function OrbitFooter.enable(ui, plugin)
         s.plugin = plugin or s.plugin
         OrbitFooter.applyBar(footer)
         OrbitFooter.applyText(footer)
+        OrbitFooter.applyView(footer)
         OrbitFooter.repaint(footer)
         return true
     end
     local cls = classOf(footer)
-    s = { ui = ui, plugin = plugin }
+    local view = footer.view or (ui and ui.view)
+    local view_cls = view and classOf(view)
+    s = { ui = ui, plugin = plugin, painting_depth = 0 }
     states[footer] = s
 
     s.paint = function(bar, bb, x, y)
@@ -727,6 +929,32 @@ function OrbitFooter.enable(ui, plugin)
             local fn = s.prev_pb_paint or (classOf(bar) and classOf(bar).paintTo)
             if fn then fn(bar, bb, x, y) end
         end
+    end
+
+    s.view_paint = function(this, bb, x, y)
+        local orig = s.prev_view_paint or (view_cls and view_cls.paintTo)
+        local pos = setting(s, "footer_position", "bottom")
+        local active = (this.footer_visible ~= false) and not (footer.settings and footer.settings.disabled)
+        s.painting_depth = s.painting_depth + 1
+        local ok, err
+        if pos == "top" and active then
+            local prev_fv = this.footer_visible
+            this.footer_visible = false
+            ok, err = pcall(function() if orig then orig(this, bb, x, y) end end)
+            this.footer_visible = prev_fv
+            if ok and s.painting_depth == 1 then
+                local ok2, err2 = pcall(paintFooterAtTop, footer, s, bb, x, y)
+                if not ok2 then logger.warn("orbitreader: top footer paint failed:", err2) end
+            end
+        else
+            ok, err = pcall(function() if orig then orig(this, bb, x, y) end end)
+            if ok and pos == "both" and active and s.painting_depth == 1 then
+                local ok2, err2 = pcall(OrbitFooter.paintTopBar, footer, s, bb, x, y)
+                if not ok2 then logger.warn("orbitreader: dual top bar paint failed:", err2) end
+            end
+        end
+        s.painting_depth = s.painting_depth - 1
+        if not ok then error(err, 0) end
     end
 
     s.prev_ufc = rawget(footer, "updateFooterContainer")
@@ -745,13 +973,15 @@ function OrbitFooter.enable(ui, plugin)
 
     s.prev_uft = rawget(footer, "updateFooterText")
     s.uft = function(this, force_repaint, full_repaint)
-        -- Let stock updateFooterText compute sizing/visibility safely without painting stock text first.
         clearRowWidget(this, s)
         local fn = s.prev_uft or (cls and cls.updateFooterText)
         if fn then fn(this, false, false) end
         OrbitFooter.updateRow(this, s)
         if force_repaint then
-            if this.view and this.view.footer_visible and not full_repaint then
+            local pos = setting(s, "footer_position", "bottom")
+            if pos == "top" or pos == "both" then
+                UIManager:setDirty((this.view and this.view.dialog) or Theme.rootWindow(this.ui or ui), "ui")
+            elseif this.view and this.view.footer_visible and not full_repaint then
                 if UIManager.widgetRepaint then
                     pcall(UIManager.widgetRepaint, UIManager, this, 0, 0)
                 end
@@ -761,7 +991,7 @@ function OrbitFooter.enable(ui, plugin)
                 end
             else
                 local d = this.footer_content and this.footer_content.dimen
-                UIManager:setDirty(this.view and this.view.dialog or Theme.rootWindow(this.ui), "ui", d)
+                UIManager:setDirty((this.view and this.view.dialog) or Theme.rootWindow(this.ui), "ui", d)
             end
         end
     end
@@ -777,6 +1007,7 @@ function OrbitFooter.enable(ui, plugin)
 
     OrbitFooter.applyBar(footer)
     OrbitFooter.applyText(footer)
+    OrbitFooter.applyView(footer)
     OrbitFooter.repaint(footer)
     return true
 end
@@ -786,9 +1017,11 @@ function OrbitFooter.disable(ui)
     local footer = footerOf(ui)
     local s = footer and states[footer]
     if not s then return false end
+    local had_top = setting(s, "footer_position", "bottom") ~= "bottom"
     states[footer] = nil
     clearRowWidget(footer, s)
     if s.pb and rawget(s.pb, "paintTo") == s.paint then s.pb.paintTo = s.prev_pb_paint end
+    if s.view and rawget(s.view, "paintTo") == s.view_paint then s.view.paintTo = s.prev_view_paint end
     if rawget(footer, "updateFooterContainer") == s.ufc then footer.updateFooterContainer = s.prev_ufc end
     if rawget(footer, "updateFooterText") == s.uft then footer.updateFooterText = s.prev_uft end
     if rawget(footer, "onTocReset") == s.toc then footer.onTocReset = s.prev_toc end
@@ -797,6 +1030,9 @@ function OrbitFooter.disable(ui)
     end
     if footer.horizontal_group and footer.horizontal_group.resetLayout then
         footer.horizontal_group:resetLayout()
+    end
+    if had_top then
+        UIManager:setDirty((footer.view and footer.view.dialog) or Theme.rootWindow(footer.ui or ui), "ui")
     end
     OrbitFooter.repaint(footer)
     return true

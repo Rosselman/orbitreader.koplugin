@@ -382,17 +382,23 @@ There is **no font-face option**. The face belongs to ReaderFont, which sends `E
   5. Refresh with `footer:onUpdateFooter(true)`, which repaints only `footer_content.dimen` (L2265-2276, 2388-2398), or with `UIManager:setDirty(ui.dialog, "ui")`. **Never** use `refreshFooter(true, true)` on CRE because it fires `SetPageBottomMargin` and re-paginates the book.
   6. Re-apply in `onReaderReady`.
 
-### 5.1 BookOrbit Widget-Level `orbit_footer.lua` & `Alt status bar`
+### 5.1 BookOrbit Widget-Level `orbit_footer.lua`, `Theme.StatusIcon` & Bar Modes
 - **Instance-level hook set:**
   1. `footer.progress_bar.paintTo`: scoped strictly to the footer's bar instance (never mutates `ProgressWidget.paintTo` globally). Thick bars (`not progress_style_thin` and `h >= max(5, px(6))`) paint a `1 px` bordered BookOrbit pill track with proportional fill (`p.accent` on color, `INK.black` on grayscale) and chapter ticks inverted `INK.white` over filled segments and `INK.black` over unfilled segments (when `toc_markers ~= false` and not `chapter_progress_bar`). Thin bars (`progress_style_thin == true` or `h < 5`) paint a crisp flat hairline bar (`Theme.paintTrack(..., flat = true)`) with crisp ticks.
   2. `footer.updateFooterText`: replaces `footer.text_container[1]` with a BookOrbit `HorizontalGroup` built strictly from `footer.mode_index` (preserving user item selection, order, `all_at_once` vs tap-to-cycle, and 0/1/2 `Dynamic filler` segments via pixel-exact `HorizontalSpan`s):
      - `battery`: scaled `Theme.BatteryIcon` (`width`/`height` matched to the footer font cap height, proportional fill, terminal nub, charging tick) + regular sans `%` (honoring aux battery and `battery_hide_threshold`).
      - `time`: bold sans clock via `datetime.secondsToHour` honoring `twelve_hour_clock`, with no `⌚` / `🕓` prefix.
      - Adjacent `battery` + `time` on the same segment (in either order) omit the separator and join with clean spacing (`[BatteryBar] 82%  12:43`).
-     - Remaining items strip noisy stock `symbol_prefix` glyphs (`⇒`, `⇐`, `↣`, `↢`, `⤠`, `⤟`, `⏳`, `⤻`, `⥖`, `☼`, `💡`, ``, ``, ``, ``, `\u{F097}`, `🔋`), replace ` | ` pipe separators with ` · ` (honoring explicit `"bullet"`, `"dot"`, `"none"`), use `NotoSans-Regular.ttf` at `text_font_size` (preserving customized non-`NotoSans` `text_font_face` / `item_font_name`), and clamp `book_title` / `book_author` / `book_chapter` with `max_width` so right-aligned status items never overflow.
-  3. `footer.updateFooterContainer` & `footer.onTocReset`: re-apply shadows/row widget and invalidate the chapter-tick cache.
-- **Height & Night Mode invariance:** `footer.height`, `footer.bottom_padding`, `footer.text_container.dimen.h`, `footer.settings`, and `G_reader_settings` are never mutated, preventing EPUB re-pagination. Monochrome ink tokens (`INK.black` / `INK.g4` / `INK.white`) rely on KOReader's single-pass Night Mode inversion without double-inverting.
-- **Pairing with `crengine`'s internal `Alt status bar` (`creoptions.lua:670-681`):** `status_line` (`0` = enabled, `1` = disabled) renders `crengine`'s independent top status header above page text and is not part of `ReaderFooter`. Users can disable it via **`Top menu → Gear → Status bar → Alt status bar`** for a single BookOrbit status bar at the bottom, or keep it enabled alongside `orbit_footer`.
+     - Pure-`Blitbuffer` `Theme.StatusIcon` mini-icons (`orbit_theme.lua`, toggled via `footer_item_icons = true`): `chapter_progress` (`→|` for `pages_left`), `pages_left` (stacked sheet corner for `pages_left_book`), `time_left` (hourglass for `book_time_to_read`), `chapter_time_left` (stopwatch for `chapter_time_to_read`), `frontlight` (sun), `frontlight_warmth` (warm crescent), `wifi` (2-arc signal, dimmed when off), `mem_usage` (IC chip), and `bookmark_count` (ribbon outline). Deliberately omits redundant icons on `time`, `page_progress`, and `percentage`.
+     - Remaining items strip noisy stock `symbol_prefix` glyphs, replace ` | ` pipe separators with ` · ` (honoring explicit `"bullet"`, `"dot"`, `"none"`), use `NotoSans-Regular.ttf` at `text_font_size` while preserving customized non-`NotoSans` `text_font_face` / `item_font_name`, and clamp `book_title` / `book_author` / `book_chapter` with `max_width` so right-aligned status items never overflow.
+  3. `view.paintTo` (instance-scoped on `footer.view`, guarded against recursive `ReaderView:paintTo` rerenders via `painting_depth`):
+     - **`"bottom"` (default):** original `ReaderView:paintTo` paints `ReaderFooter` at the bottom edge unchanged.
+     - **`"top"`:** temporarily hides `view.footer_visible` inside `orig_view_paint` (preserving it everywhere else), then paints an opaque `INK.white` strip (optional `1 px` `INK.g2` hairline divider via `top_bar_divider`) + styled `ReaderFooter` flush at `y = 0`.
+     - **`"both"` (Dual BookOrbit Bars):** paints the bottom `ReaderFooter` normally and adds a matched opaque top strip at `y = 0` with configurable left preset (`top_bar_left`: `"author_title"`, `"book_title"`, `"chapter_title"`, `"title_chapter"`, or `"none"`) and optional right `[BatteryBar] [pct%]  [bold HH:MM]` cluster (`top_bar_right_status = true`). When `dedup_bottom_status = true`, automatically omits `battery` and `time` from the bottom bar in `"both"` mode.
+     - **No top tap zone** is registered, preserving KOReader's top menu / OrbitReader quick-settings gestures untouched.
+  4. `footer.updateFooterContainer` & `footer.onTocReset`: re-apply shadows/row widget and invalidate the chapter-tick cache.
+- **Height & Night Mode invariance:** `footer.height`, `footer.bottom_padding`, `footer.text_container.dimen.h`, `footer.settings`, and `G_reader_settings` are never mutated, preventing EPUB re-pagination. Monochrome ink tokens (`INK.black` / `INK.g3` / `INK.g4` / `INK.white`) rely on KOReader's single-pass Night Mode inversion without double-inverting.
+- **Pairing with `crengine`'s internal `Alt status bar` (`creoptions.lua:670-681`):** `status_line` (`0` = enabled, `1` = disabled) renders `crengine`'s independent top status header above page text and is not part of `ReaderFooter`. Disable it via **`Bottom menu → Gear tab → Alt Status Bar → Off`** (`Top menu → Gear → Status bar → Alt status bar` only configures its displayed fields) for a clean single top bar, or pair it with `orbit_footer`.
 
 ---
 
@@ -438,7 +444,13 @@ flowchart TD
 | `tap_zone` | `"center"` | `"center"` {1/4,1/5,1/2,3/5}, `"wide"` {1/8,1/8,3/4,3/4}, or `"top"` (MENU + MENU_EXT taps only; swipe-down untouched). Old `medium` / `narrow` values map to `center`. |
 | `card_style` | `"outline"` | `"outline"` or `"soft"` (`"ink"` reserved) |
 | `config_sheet` | true | Replace the stock bottom ConfigDialog |
-| `custom_footer` | true | Restyle the persistent reader status bar (`orbit_footer`, menu label: `Style reader status bar`) |
+| `custom_footer` | true | Restyle the persistent reader status bar (`orbit_footer`, submenu: `Reader status bar`) |
+| `footer_item_icons` | true | Show pure-`Blitbuffer` `Theme.StatusIcon` mini-icons beside footer items |
+| `footer_position` | `"bottom"` | Status bar placement (`bottom` \| `top` \| `both`) |
+| `top_bar_left` | `"author_title"` | Dual top bar left preset (`author_title` \| `book_title` \| `chapter_title` \| `title_chapter` \| `none`) |
+| `top_bar_right_status` | true | Show `[BatteryBar] [pct%]  [bold HH:MM]` on the dual top bar |
+| `top_bar_divider` | false | Optional `1 px` `INK.g2` hairline divider under the top status bar |
+| `dedup_bottom_status` | true | Hide duplicate `battery` & `time` on the bottom bar in `"both"` mode |
 | `highlight_menu` | true | Replace text-selection & highlight popups (`orbit_highlight`) |
 | `dict_sheet` | true | Replace dictionary & Wikipedia popups (`orbit_dict`) |
 | `toc_sheet` | true | Replace Table of Contents (`orbit_toc`) |
