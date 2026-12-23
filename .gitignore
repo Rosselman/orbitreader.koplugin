@@ -3,3 +3,4 @@ _reference/
 *.swp
 __pycache__/
 *.zip
+dist/

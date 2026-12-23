@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install LuaJIT test runner dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends luajit zip unzip
+
+      - name: Run LuaJIT bytecode and smoke test suite
+        run: python3 tests/run_smoke.py
+
+      - name: Build and verify release zip (enforces _meta.lua version == tag)
+        run: ./scripts/package_release.sh
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/orbitreader.koplugin.zip
+            dist/SHA256SUMS.txt

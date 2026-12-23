@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install LuaJIT test runner dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends luajit zip unzip
+
+      - name: Run LuaJIT bytecode and smoke test suite
+        run: python3 tests/run_smoke.py
+
+      - name: Build and verify release zip
+        run: ./scripts/package_release.sh
