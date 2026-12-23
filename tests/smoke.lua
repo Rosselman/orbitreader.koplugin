@@ -1750,10 +1750,10 @@ end
 print("orbitreader smoke suite")
 
 -- ---------------------------------------------------------------- meta & guard
-test("Meta: _meta.lua exposes name and v1.0.0 version", function()
+test("Meta: _meta.lua exposes name and v1.1.0 version", function()
     local meta = dofile("orbitreader.koplugin/_meta.lua")
     eq(meta.name, "orbitreader")
-    eq(meta.version, "1.0.0")
+    eq(meta.version, "1.1.0")
     truthy(type(meta.fullname) == "string" and meta.fullname ~= "")
     truthy(type(meta.description) == "string" and meta.description ~= "")
 end)
@@ -2998,14 +2998,15 @@ test("Footer: top-bar (x,y) offsets, thumbnail guard, render_mode=0, partial dir
     for _, mode in ipairs({ "top", "both" }) do
         plugin:setSetting("footer_position", mode)
         plugin:onSettingChanged("footer_position")
+        local expect_h = Footer.getTopBarHeight(ui)
         clearLog()
         footer:onUpdateFooter(true)
-        truthy(sawTopDirty(0, tr.h), mode .. ": onUpdateFooter(true) marked top strip dirty")
+        truthy(sawTopDirty(0, expect_h), mode .. ": onUpdateFooter(true) marked top strip dirty")
 
         clearLog()
         view:onReaderFooterVisibilityChange()
         eq(count("orig_vis_change"), 1, mode .. ": chained original onReaderFooterVisibilityChange")
-        truthy(sawTopDirty(0, tr.h), mode .. ": visibility change marked top strip dirty")
+        truthy(sawTopDirty(0, expect_h), mode .. ": visibility change marked top strip dirty")
     end
 
     -- 4. Switching from "both" -> "bottom" marks old top strip dirty so removed strip clears cleanly.
@@ -3018,6 +3019,153 @@ test("Footer: top-bar (x,y) offsets, thumbnail guard, render_mode=0, partial dir
     Footer.disable(ui)
     eq(rawget(view, "paintTo"), nil, "ReaderView.paintTo restored")
     eq(rawget(view, "onReaderFooterVisibilityChange"), nil, "ReaderView.onReaderFooterVisibilityChange restored")
+    eq(gsettings_writes, 0)
+end)
+
+test("Footer: X4 Pro top progress bar (book/chapter/no-TOC/off, pill/thick/thin, ticks & dedup_bottom_progress)", function()
+    reset()
+    local ReaderView = Widget:extend{}
+    function ReaderView:paintTo(bb, x, y)
+        rec("view_paint", x, y)
+    end
+
+    local ui = makeUI()
+    ui.doc_props = { authors = "Frank Herbert", display_title = "Dune" }
+    -- Chapter runs pages 11..30 (20 pages); on page 16 -> 6/20 = 0.30.
+    ui.toc.getChapterPagesDone = function(_, p) return (p >= 11 and p <= 30) and (p - 11) or nil end
+    ui.toc.getChapterPageCount = function(_, p) return (p >= 11 and p <= 30) and 20 or nil end
+    ui.toc.getTocTicksFlattened = function() return { 40, 120 } end -- 0.2 (filled at 0.5), 0.6 (unfilled)
+
+    local footer = makeFullFooter({
+        all_at_once = true,
+        progress_bar_position = "above",
+        page_progress = true,
+        battery = true,
+        time = true,
+    })
+    footer.pageno = 100
+    footer.pages = 200
+    footer.percent_finished = 0.5
+    local h0 = footer:getHeight()
+    local settings_copy = {}
+    for k, v in pairs(footer.settings) do settings_copy[k] = v end
+
+    local view = ReaderView:new{
+        footer = footer, footer_visible = true, dialog = ui,
+        dimen = Geom:new{ x = 0, y = 0, w = 1072, h = 1448 },
+    }
+    ui.view = view
+    footer.view = view
+    footer.ui = ui
+
+    local plugin = newPlugin(ui)
+    plugin:setSetting("footer_position", "both")
+    plugin:setSetting("top_progress_bar", "off")
+    plugin:onReaderReady()
+    local h_off = Footer.getTopBarHeight(ui)
+    truthy(h_off > 0, "base top bar height > 0")
+
+    -- 1. top_progress_bar = "book", style = "pill" (expands height, draws bordered pill rounded rects)
+    plugin:setSetting("top_progress_bar", "book")
+    plugin:setSetting("top_progress_style", "pill")
+    plugin:setSetting("top_progress_ticks", false)
+    plugin:onSettingChanged("top_progress_bar")
+    local h_pill = Footer.getTopBarHeight(ui)
+    truthy(h_pill > h_off, "pill top progress bar expands topBarHeight")
+
+    local rects, rounded = {}, {}
+    local bb = newBB()
+    function bb:paintRect(x, y, w, h, c) table.insert(rects, { x = x, y = y, w = w, h = h, c = c }) end
+    function bb:paintRoundedRect(x, y, w, h, c, r) table.insert(rounded, { x = x, y = y, w = w, h = h, c = c, r = r }) end
+    view:paintTo(bb, 0, 0)
+    truthy(#rounded >= 3, "pill draws border + track + fill rounded rects")
+
+    -- 2. top_progress_style = "thick" is taller than "pill", and ticks invert white/black.
+    plugin:setSetting("top_progress_style", "thick")
+    plugin:setSetting("top_progress_ticks", true)
+    plugin:onSettingChanged("top_progress_style")
+    local h_thick = Footer.getTopBarHeight(ui)
+    truthy(h_thick > h_pill, "thick top progress bar taller than medium pill")
+    rects, rounded = {}, {}
+    view:paintTo(bb, 0, 0)
+    local saw_white_tick, saw_black_tick = false, false
+    for _, r in ipairs(rects) do
+        if r.w <= 4 and r.h > 2 then
+            if r.c == BB.COLOR_WHITE then saw_white_tick = true end
+            if r.c == BB.COLOR_BLACK then saw_black_tick = true end
+        end
+    end
+    truthy(saw_white_tick, "top bar book tick inverted white over filled region")
+    truthy(saw_black_tick, "top bar book tick black over unfilled region")
+
+    -- 3. top_progress_style = "thin" draws flat rects only in the progress band (ignoring BatteryIcon).
+    plugin:setSetting("top_progress_style", "thin")
+    plugin:onSettingChanged("top_progress_style")
+    rects, rounded = {}, {}
+    view:paintTo(bb, 0, 0)
+    local prog_rounded = 0
+    for _, r in ipairs(rounded) do
+        if r.y >= footer.height + footer.bottom_padding then prog_rounded = prog_rounded + 1 end
+    end
+    eq(prog_rounded, 0, "thin hairline top progress bar draws flat rects only")
+    truthy(#rects >= 3, "thin top bar draws bg + track + fill")
+
+    -- 4. top_progress_bar = "chapter" computes chapter fraction, falls back to book when no TOC.
+    plugin:setSetting("top_progress_bar", "chapter")
+    footer.pageno = 16
+    local f_chap = Footer.topProgressFraction(footer, { ui = ui, plugin = plugin })
+    truthy(math.abs(f_chap - 0.30) < 0.001, "chapter progress fraction == 6/20")
+    ui.toc.getChapterPageCount = function() return nil end
+    ui.toc.getChapterPagesDone = function() return nil end
+    footer.pageno = 100
+    footer.percent_finished = 0.5
+    local f_fallback = Footer.topProgressFraction(footer, { ui = ui, plugin = plugin })
+    truthy(math.abs(f_fallback - 0.5) < 0.001, "no-TOC falls back gracefully to book progress")
+
+    -- 5. Switching thick -> off marks the FULL previous height dirty so pill remnants clear cleanly.
+    plugin:setSetting("top_progress_bar", "book")
+    plugin:setSetting("top_progress_style", "thick")
+    plugin:onSettingChanged("top_progress_style")
+    view:paintTo(newBB(), 0, 0)
+    clearLog()
+    plugin:setSetting("top_progress_bar", "off")
+    plugin:onSettingChanged("top_progress_bar")
+    local saw_full_clear = false
+    for _, e in ipairs(log) do
+        if e.kind == "dirty" and e[3] and e[3].h >= h_thick then saw_full_clear = true end
+    end
+    truthy(saw_full_clear, "thick -> off dirties at least previous thick height")
+    eq(Footer.getTopBarHeight(ui), h_off, "topBarHeight shrinks back when off")
+
+    -- 6. dedup_bottom_progress suppresses bottom progress bar without mutating footer.height or settings.
+    plugin:setSetting("top_progress_bar", "book")
+    plugin:setSetting("dedup_bottom_progress", true)
+    plugin:onSettingChanged("dedup_bottom_progress")
+    local pb_rects, pb_rounded = {}, {}
+    local pb_bb = newBB()
+    function pb_bb:paintRect(x, y, w, h, c) table.insert(pb_rects, { x = x, y = y, w = w, h = h, c = c }) end
+    function pb_bb:paintRoundedRect(x, y, w, h, c, r) table.insert(pb_rounded, { x = x, y = y, w = w, h = h, c = c, r = r }) end
+    footer.progress_bar:paintTo(pb_bb, 0, 1400)
+    eq(#pb_rects + #pb_rounded, 0, "bottom progress_bar suppressed when dedup_bottom_progress = true")
+    eq(footer:getHeight(), h0, "footer.height unchanged")
+    for k, v in pairs(settings_copy) do eq(footer.settings[k], v, "footer.settings untouched: " .. k) end
+
+    -- Alongside mode reclaims progress_bar.width = 0 cleanly when deduplicated.
+    footer.settings.progress_bar_position = "alongside"
+    footer:onUpdateFooter(true)
+    eq(footer.progress_bar.width, 0, "alongside progress_bar.width == 0 when deduplicated")
+    footer.settings.progress_bar_position = "above"
+
+    -- Turning dedup_bottom_progress off restores bottom progress bar immediately.
+    plugin:setSetting("dedup_bottom_progress", false)
+    plugin:onSettingChanged("dedup_bottom_progress")
+    footer.progress_bar:paintTo(pb_bb, 0, 1400)
+    truthy(#pb_rounded > 0, "bottom progress_bar paints again when dedup_bottom_progress = false")
+
+    -- Clean detach restores stock progress_bar & ReaderView.
+    Footer.disable(ui)
+    eq(rawget(footer.progress_bar, "paintTo"), nil)
+    eq(rawget(view, "paintTo"), nil)
     eq(gsettings_writes, 0)
 end)
 

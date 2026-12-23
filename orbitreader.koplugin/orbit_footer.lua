@@ -404,6 +404,90 @@ function OrbitFooter.ticks(footer, s)
     return list
 end
 
+local function shouldDedupBottomProgress(s)
+    return setting(s, "footer_position", "bottom") == "both"
+        and setting(s, "top_progress_bar", "book") ~= "off"
+        and setting(s, "dedup_bottom_progress", true) == true
+end
+
+local function topProgressMetrics(s)
+    if setting(s, "footer_position", "bottom") ~= "both" then
+        return 0, 0, 0
+    end
+    local mode = setting(s, "top_progress_bar", "book")
+    if mode == "off" or not mode then
+        return 0, 0, 0
+    end
+    local style = setting(s, "top_progress_style", "pill")
+    local prog_h
+    if style == "thin" then
+        prog_h = math.max(2, px(2))
+    elseif style == "thick" then
+        prog_h = math.max(8, px(8))
+    else
+        prog_h = math.max(6, px(6))
+    end
+    return prog_h, px(3), px(3) -- height, gap above, padding below
+end
+
+local function clamp01(v)
+    if type(v) ~= "number" or v ~= v then return 0 end
+    return Theme.clamp(v, 0, 1)
+end
+
+--- Computes book or chapter progress fraction in [0.0, 1.0].
+--- Falls back gracefully to book progress when a document has no TOC.
+function OrbitFooter.topProgressFraction(footer, s)
+    local mode = setting(s, "top_progress_bar", "book")
+    if mode == "off" or not mode then return nil end
+
+    local ui = (s and s.ui) or footer.ui
+    local pageno = footer.pageno or (ui and ui.getCurrentPage and safeCall(function() return ui:getCurrentPage() end, 1)) or 1
+    local pages = footer.pages
+    if type(pages) ~= "number" or pages <= 0 then
+        pages = (ui and ui.document and safeCall(function() return ui.document:getPageCount() end, 0)) or 0
+    end
+
+    local function bookFrac()
+        if type(footer.getBookProgress) == "function" then
+            local ok, f = pcall(footer.getBookProgress, footer)
+            if ok and type(f) == "number" then return clamp01(f) end
+        end
+        if ui and ui.document and type(ui.document.hasHiddenFlows) == "function"
+            and safeCall(function() return ui.document:hasHiddenFlows() end, false) then
+            local flow = safeCall(function() return ui.document:getPageFlow(pageno) end, 0)
+            local page = safeCall(function() return ui.document:getPageNumberInFlow(pageno) end, pageno)
+            local total = safeCall(function() return ui.document:getTotalPagesInFlow(flow) end, pages)
+            if total and total > 0 then return clamp01(page / total) end
+        end
+        if type(footer.percent_finished) == "number" then
+            return clamp01(footer.percent_finished)
+        end
+        if pages > 0 then return clamp01(pageno / pages) end
+        return 0
+    end
+
+    if mode == "chapter" then
+        if type(footer.getChapterProgress) == "function" then
+            local ok, f = pcall(footer.getChapterProgress, footer, true, pageno)
+            if ok and type(f) == "number" then return clamp01(f) end
+        end
+        if ui and ui.toc and type(ui.toc.getChapterPageCount) == "function" then
+            local total = safeCall(function() return ui.toc:getChapterPageCount(pageno) end, nil)
+            local done = type(ui.toc.getChapterPagesDone) == "function"
+                and safeCall(function() return ui.toc:getChapterPagesDone(pageno) end, nil)
+                or nil
+            if type(total) == "number" and total > 0 and type(done) == "number" then
+                return clamp01((done + 1) / total)
+            end
+        end
+        -- No TOC / chapter bounds: fall back gracefully to book progress.
+        return bookFrac()
+    end
+
+    return bookFrac()
+end
+
 --- Replacement for ProgressWidget:paintTo on the footer's bar instance ONLY.
 --- ProgressWidget globally is never mutated.
 function OrbitFooter.paintBar(footer, bar, bb, x, y)
@@ -413,9 +497,14 @@ function OrbitFooter.paintBar(footer, bar, bb, x, y)
     else
         bar.dimen.x, bar.dimen.y, bar.dimen.w, bar.dimen.h = x, y, w, h
     end
-    if w <= 0 or h <= 0 then return end
     local s = states[footer]
     if not s then return end
+    -- Suppress bottom progress painting when deduplicated onto the top bar,
+    -- leaving container height untouched (zero crengine re-pagination).
+    if shouldDedupBottomProgress(s) then
+        return
+    end
+    if w <= 0 or h <= 0 then return end
     local p = Theme.palette(setting(s, "card_style", nil))
     local st = footer.settings or {}
     local inset = math.max(0, (bar.margin_h or 0))
@@ -662,10 +751,31 @@ local function topLeftText(footer, s)
     return ""
 end
 
-local function topBarHeight(footer)
+local function topBarHeight(footer, s)
     local bar_h = math.max(px(24), (type(footer.height) == "number" and footer.height > 0) and footer.height or px(28))
     local top_pad = math.max(0, tonumber(footer.bottom_padding) or 0)
-    return bar_h, top_pad, bar_h + top_pad
+    local pos = s and setting(s, "footer_position", "bottom") or "bottom"
+    if pos == "top" then
+        local fc = footer.footer_content
+        if fc and type(fc.getSize) == "function" then
+            local ok, sz = pcall(fc.getSize, fc)
+            if ok and sz and type(sz.h) == "number" and sz.h > bar_h then
+                bar_h = sz.h
+            end
+        end
+        return bar_h, top_pad, bar_h + top_pad
+    end
+    local prog_h, prog_gap, prog_pad = topProgressMetrics(s)
+    local extra = prog_h > 0 and (prog_gap + prog_h + prog_pad) or 0
+    return bar_h, top_pad, bar_h + top_pad + extra
+end
+
+function OrbitFooter.getTopBarHeight(ui)
+    local footer = footerOf(ui)
+    local s = footer and states[footer]
+    if not (footer and s) then return 0 end
+    local _bar_h, _top_pad, total_h = topBarHeight(footer, s)
+    return total_h
 end
 
 --- True when `ReaderView:paintTo` is drawing into an off-screen thumbnail or
@@ -688,7 +798,7 @@ local function isOffscreenTarget(view, bb)
 end
 
 --- Marks the exact top strip rectangle dirty for partial E Ink refreshes.
-function OrbitFooter.markTopBarDirty(footer, s)
+function OrbitFooter.markTopBarDirty(footer, s, min_h)
     s = s or (footer and states[footer])
     local view = (s and s.view) or (footer and footer.view) or (s and s.ui and s.ui.view)
     if not view then return nil end
@@ -696,8 +806,9 @@ function OrbitFooter.markTopBarDirty(footer, s)
     local vx = (d and type(d.x) == "number") and d.x or 0
     local vy = (d and type(d.y) == "number") and d.y or 0
     local vw = (d and type(d.w) == "number" and d.w > 0) and d.w or Screen:getWidth()
-    local _bar_h, _top_pad, total_h = topBarHeight(footer)
-    local top_rect = Geom:new{ x = vx, y = vy, w = vw, h = total_h }
+    local _bar_h, _top_pad, total_h = topBarHeight(footer, s)
+    local dirty_h = math.max(total_h, min_h or 0)
+    local top_rect = Geom:new{ x = vx, y = vy, w = vw, h = dirty_h }
     local target = view.dialog or view
     UIManager:setDirty(target, "ui", top_rect)
     return top_rect
@@ -711,7 +822,8 @@ function OrbitFooter.paintTopBar(footer, s, bb, x, y)
     local st = footer.settings or {}
     local p = Theme.palette(setting(s, "card_style", nil))
     local face, font_size = resolveFace(footer)
-    local bar_h, top_pad, total_h = topBarHeight(footer)
+    local bar_h, top_pad, total_h = topBarHeight(footer, s)
+    local prog_h, prog_gap = topProgressMetrics(s)
     local p_margin = Screen.scaleBySize and Screen:scaleBySize(st.progress_margin_width or 10) or (st.progress_margin_width or 10)
     local mx = st.disable_progress_bar and (footer.horizontal_margin or px(10)) or p_margin
     local inner_w = math.max(px(40), sw - 2 * mx)
@@ -764,6 +876,50 @@ function OrbitFooter.paintTopBar(footer, s, bb, x, y)
         right_grp:paintTo(bb, x + sw - mx - rs.w, ry)
         freeWidget(right_grp)
     end
+
+    -- X4 Pro-style top progress bar aligned flush with left text & right clock.
+    if prog_h > 0 then
+        local prog_y = y + top_pad + bar_h + prog_gap
+        local style = setting(s, "top_progress_style", "pill")
+        local mode = setting(s, "top_progress_bar", "book")
+        local frac = OrbitFooter.topProgressFraction(footer, s) or 0
+        local show_ticks = (setting(s, "top_progress_ticks", false) == true) and (mode == "book")
+        local tick_w = math.max(1, tonumber(footer.progress_bar and footer.progress_bar.tick_width) or Theme.hair())
+        if style == "thin" then
+            Theme.paintTrack(bb, x + mx, prog_y, inner_w, prog_h, {
+                palette = p,
+                frac = frac,
+                bar_h = prog_h,
+                flat = true,
+                track = INK.ge,
+                fill = Theme.isColor() and p.accent or INK.black,
+                ticks = show_ticks and OrbitFooter.ticks(footer, s) or nil,
+                tick_col = INK.black,
+                tick_fill_col = INK.white,
+                tick_w = tick_w,
+                mirrored = mirrored(footer.progress_bar),
+                knob = false,
+            })
+        else
+            Theme.paintTrack(bb, x + mx, prog_y, inner_w, prog_h, {
+                palette = p,
+                frac = frac,
+                bar_h = prog_h,
+                border = 1,
+                border_col = INK.g8,
+                track = INK.white,
+                fill = Theme.isColor() and p.accent or INK.black,
+                ticks = show_ticks and OrbitFooter.ticks(footer, s) or nil,
+                tick_col = INK.black,
+                tick_fill_col = INK.white,
+                tick_w = tick_w,
+                mirrored = mirrored(footer.progress_bar),
+                knob = false,
+            })
+        end
+    end
+
+    s.last_top_h = total_h
     s.last_top_rect = Geom:new{ x = x, y = y, w = sw, h = total_h }
 end
 
@@ -772,7 +928,7 @@ local function paintFooterAtTop(footer, s, bb, x, y)
     x, y = x or 0, y or 0
     local view = (s and s.view) or footer.view or (s and s.ui and s.ui.view)
     local sw = (view and view.dimen and view.dimen.w and view.dimen.w > 0) and view.dimen.w or Screen:getWidth()
-    local bar_h, top_pad, total_h = topBarHeight(footer)
+    local bar_h, top_pad, total_h = topBarHeight(footer, s)
     Theme.fillRect(bb, x, y, sw, total_h, INK.white)
     if setting(s, "top_bar_divider", false) == true then
         Theme.fillRect(bb, x, y + total_h - 1, sw, 1, INK.g2)
@@ -796,6 +952,7 @@ local function paintFooterAtTop(footer, s, bb, x, y)
     if footer.footer_content then
         footer.footer_content.dimen = rect
     end
+    s.last_top_h = total_h
     s.last_top_rect = rect
 end
 
@@ -855,7 +1012,7 @@ function OrbitFooter.applyView(footer)
     view.onReaderFooterVisibilityChange = s.view_vis
 end
 
-local function availableTextWidth(footer)
+local function availableTextWidth(footer, s)
     local sw = footer._saved_screen_width or Screen:getWidth()
     local st = footer.settings or {}
     local h_margin = footer.horizontal_margin or 0
@@ -867,6 +1024,8 @@ local function availableTextWidth(footer)
             return math.max(1, math.floor(sw - 2 * p_margin))
         end
         return math.max(1, math.floor(sw - 2 * h_margin))
+    elseif s and shouldDedupBottomProgress(s) then
+        return math.max(1, math.floor(sw - 2 * p_margin))
     else
         local min_pct = tonumber(st.progress_bar_min_width_pct) or 20
         local max_ratio = (100 - min_pct) / 100
@@ -880,7 +1039,7 @@ function OrbitFooter.updateRow(footer, s)
         clearRowWidget(footer, s)
         return false
     end
-    local max_w = availableTextWidth(footer)
+    local max_w = availableTextWidth(footer, s)
     local ok, row, row_w = pcall(OrbitFooter.buildRow, footer, s, max_w)
     if not ok then
         logger.warn("orbitreader: footer row build failed:", row)
@@ -909,6 +1068,9 @@ function OrbitFooter.updateRow(footer, s)
         if footer.progress_bar then
             footer.progress_bar.width = math.max(0, math.floor(sw - 2 * p_margin))
         end
+    elseif shouldDedupBottomProgress(s) then
+        footer.text_width = (st.dynamic_filler or st.dynamic_filler2) and max_w or math.min(max_w, row_w)
+        if footer.progress_bar then footer.progress_bar.width = 0 end
     else
         if st.progress_bar_lock_width then
             local min_pct = tonumber(st.progress_bar_min_width_pct) or 20
@@ -962,13 +1124,18 @@ function OrbitFooter.enable(ui, plugin)
     if s then
         s.plugin = plugin or s.plugin
         local new_pos = setting(s, "footer_position", "bottom")
-        local pos_changed = s.last_pos ~= new_pos
+        local new_prog = setting(s, "top_progress_bar", "book")
+        local new_style = setting(s, "top_progress_style", "pill")
+        local prev_h = s.last_top_h or 0
+        local changed = (s.last_pos ~= new_pos) or (s.last_top_prog ~= new_prog) or (s.last_top_style ~= new_style)
         s.last_pos = new_pos
+        s.last_top_prog = new_prog
+        s.last_top_style = new_style
         OrbitFooter.applyBar(footer)
         OrbitFooter.applyText(footer)
         OrbitFooter.applyView(footer)
-        if pos_changed then
-            OrbitFooter.markTopBarDirty(footer, s)
+        if changed then
+            OrbitFooter.markTopBarDirty(footer, s, prev_h)
             local d = footer.footer_content and footer.footer_content.dimen
             UIManager:setDirty((footer.view and footer.view.dialog) or Theme.rootWindow(footer.ui or ui), "ui", d)
         end
@@ -978,7 +1145,15 @@ function OrbitFooter.enable(ui, plugin)
     local cls = classOf(footer)
     local view = footer.view or (ui and ui.view)
     local view_cls = view and classOf(view)
-    s = { ui = ui, plugin = plugin, painting_depth = 0, last_pos = setting({ plugin = plugin }, "footer_position", "bottom") }
+    s = {
+        ui = ui,
+        plugin = plugin,
+        painting_depth = 0,
+        last_pos = setting({ plugin = plugin }, "footer_position", "bottom"),
+        last_top_prog = setting({ plugin = plugin }, "top_progress_bar", "book"),
+        last_top_style = setting({ plugin = plugin }, "top_progress_style", "pill"),
+        last_top_h = 0,
+    }
     states[footer] = s
 
     s.paint = function(bar, bb, x, y)
@@ -1101,7 +1276,7 @@ function OrbitFooter.disable(ui)
     if not s then return false end
     local had_top = setting(s, "footer_position", "bottom") ~= "bottom"
     if had_top then
-        OrbitFooter.markTopBarDirty(footer, s)
+        OrbitFooter.markTopBarDirty(footer, s, s.last_top_h or 0)
     end
     states[footer] = nil
     clearRowWidget(footer, s)

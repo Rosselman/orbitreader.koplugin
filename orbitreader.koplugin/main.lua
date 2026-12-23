@@ -69,7 +69,11 @@ local DEFAULTS = {
     top_bar_left = "author_title", -- author_title | book_title | chapter_title | title_chapter | none
     top_bar_right_status = true,   -- battery + bold clock on dual top bar
     top_bar_divider = false,       -- optional 1px hairline under top bar
+    top_progress_bar = "book",     -- book | chapter | off (X4 Pro top progress bar in dual mode)
+    top_progress_style = "pill",   -- pill | thick | thin
+    top_progress_ticks = false,    -- show chapter ticks on top progress bar (book mode)
     dedup_bottom_status = true,    -- hide battery & clock on bottom bar when shown on top
+    dedup_bottom_progress = true,  -- hide bottom progress bar when shown on dual top bar
     highlight_menu = true,    -- replace text-selection & highlight popups
     dict_sheet = true,        -- replace dictionary & Wikipedia popups
     toc_sheet = true,         -- replace Table of Contents with BookOrbit sheet
@@ -1103,6 +1107,45 @@ function OrbitReader:addToMainMenu(menu_items)
                             return plugin:getSetting("custom_footer") == true
                                 and plugin:getSetting("footer_position") ~= "bottom"
                         end),
+                    {
+                        text = _("Top progress bar"),
+                        enabled_func = function()
+                            return plugin:getSetting("custom_footer") == true
+                                and plugin:getSetting("footer_position") == "both"
+                        end,
+                        sub_item_table = {
+                            radio("top_progress_bar", "book", _("Book progress")),
+                            radio("top_progress_bar", "chapter", _("Chapter progress")),
+                            radio("top_progress_bar", "off", _("Off")),
+                        },
+                    },
+                    {
+                        text = _("Top progress bar style"),
+                        enabled_func = function()
+                            return plugin:getSetting("custom_footer") == true
+                                and plugin:getSetting("footer_position") == "both"
+                                and plugin:getSetting("top_progress_bar") ~= "off"
+                        end,
+                        sub_item_table = {
+                            radio("top_progress_style", "pill", _("Medium pill")),
+                            radio("top_progress_style", "thick", _("Thick pill")),
+                            radio("top_progress_style", "thin", _("Thin hairline")),
+                        },
+                    },
+                    toggle("top_progress_ticks", _("Show chapter ticks on top progress bar"),
+                        _("Draws inverted chapter ticks along the top bar when showing book progress."),
+                        function()
+                            return plugin:getSetting("custom_footer") == true
+                                and plugin:getSetting("footer_position") == "both"
+                                and plugin:getSetting("top_progress_bar") == "book"
+                        end),
+                    toggle("dedup_bottom_progress", _("Hide duplicate progress bar on bottom"),
+                        _("Suppresses the bottom progress bar in Top & Bottom mode when the top progress bar is active, without changing footer height or re-paginating."),
+                        function()
+                            return plugin:getSetting("custom_footer") == true
+                                and plugin:getSetting("footer_position") == "both"
+                                and plugin:getSetting("top_progress_bar") ~= "off"
+                        end),
                 },
             },
             toggle("highlight_menu", _("Selection & highlight card"),
@@ -1157,7 +1200,8 @@ function OrbitReader:onSettingChanged(key)
         self:applyStatusHook()
     elseif key == "custom_footer" or key == "footer_item_icons" or key == "footer_position"
         or key == "top_bar_left" or key == "top_bar_right_status" or key == "top_bar_divider"
-        or key == "dedup_bottom_status" then
+        or key == "top_progress_bar" or key == "top_progress_style" or key == "top_progress_ticks"
+        or key == "dedup_bottom_status" or key == "dedup_bottom_progress" then
         self:applyFooterHook()
     elseif key == "highlight_menu" then
         self:applyHighlightHook()

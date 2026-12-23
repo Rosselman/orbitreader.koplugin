@@ -394,7 +394,7 @@ There is **no font-face option**. The face belongs to ReaderFont, which sends `E
   3. `view.paintTo` & `view.onReaderFooterVisibilityChange` (instance-scoped on `footer.view`, guarded against recursive `ReaderView:paintTo` rerenders via `painting_depth`):
      - **`"bottom"` (default):** original `ReaderView:paintTo` paints `ReaderFooter` at the bottom edge unchanged.
      - **`"top"`:** temporarily hides `view.footer_visible` inside `orig_view_paint` (preserving it everywhere else), then paints an opaque `INK.white` strip (optional `1 px` `INK.g2` hairline divider via `top_bar_divider`) + styled `ReaderFooter` anchored at `(x, y)`.
-     - **`"both"` (Dual BookOrbit Bars):** paints the bottom `ReaderFooter` normally and adds a matched opaque top strip anchored at `(x, y)` with configurable left preset (`top_bar_left`: `"author_title"`, `"book_title"`, `"chapter_title"`, `"title_chapter"`, or `"none"`) and optional right `[BatteryBar] [pct%]  [bold HH:MM]` cluster (`top_bar_right_status = true`). When `dedup_bottom_status = true`, automatically omits `battery` and `time` from the bottom bar in `"both"` mode.
+     - **`"both"` (Dual BookOrbit Bars):** paints the bottom `ReaderFooter` normally and adds a matched opaque top strip anchored at `(x, y)` with configurable left preset (`top_bar_left`: `"author_title"`, `"book_title"`, `"chapter_title"`, `"title_chapter"`, or `"none"`), optional right `[BatteryBar] [pct%]  [bold HH:MM]` cluster (`top_bar_right_status = true`), and an X4 Pro-style top progress bar (`top_progress_bar`: `"book"` | `"chapter"` | `"off"`, `top_progress_style`: `"pill"` | `"thick"` | `"thin"`, `top_progress_ticks = false`) aligned flush with the header margins. When `dedup_bottom_status = true`, omits `battery` and `time` from the bottom bar; when `dedup_bottom_progress = true`, suppresses bottom progress bar painting (and sets `progress_bar.width = 0` in `"alongside"` mode) without altering `footer.height` or `footer.settings`.
      - **Off-screen thumbnail guard (`isOffscreenTarget`):** skips custom top-bar drawing when `bb` is smaller than `view.dimen` (e.g. `readerthumbnail.lua:512`), or when `bb ~= Screen.bb` and `view.dimen.w < Screen:getWidth()`. Intentionally does **not** check `view.render_mode`, because KOReader stores the DjVu/PDF color render mode there (`readerview.lua:51, 972-973`) and it is non-nil on normal screen renders.
      - **Partial E Ink refreshes (`markTopBarDirty`):** live footer updates (`updateFooterText` with `force_repaint = true`, covering `auto_refresh_time`, charging, frontlight, Wi-Fi, and tap-to-cycle), `view:onReaderFooterVisibilityChange()`, dynamic `footer_position` transitions, and `disable()` mark the exact top-strip `Geom` dirty so top/dual bars never go stale until the next page turn.
      - **No top tap zone** is registered, preserving KOReader's top menu / OrbitReader quick-settings gestures untouched.
@@ -452,7 +452,11 @@ flowchart TD
 | `top_bar_left` | `"author_title"` | Dual top bar left preset (`author_title` \| `book_title` \| `chapter_title` \| `title_chapter` \| `none`) |
 | `top_bar_right_status` | true | Show `[BatteryBar] [pct%]  [bold HH:MM]` on the dual top bar |
 | `top_bar_divider` | false | Optional `1 px` `INK.g2` hairline divider under the top status bar |
+| `top_progress_bar` | `"book"` | X4 Pro top progress bar in `"both"` mode (`book` \| `chapter` \| `off`) |
+| `top_progress_style` | `"pill"` | Top progress bar style (`pill` \| `thick` \| `thin`) |
+| `top_progress_ticks` | false | Show inverted chapter ticks on top progress bar (`book` mode) |
 | `dedup_bottom_status` | true | Hide duplicate `battery` & `time` on the bottom bar in `"both"` mode |
+| `dedup_bottom_progress` | true | Suppress duplicate bottom progress bar in `"both"` mode (height invariant) |
 | `highlight_menu` | true | Replace text-selection & highlight popups (`orbit_highlight`) |
 | `dict_sheet` | true | Replace dictionary & Wikipedia popups (`orbit_dict`) |
 | `toc_sheet` | true | Replace Table of Contents (`orbit_toc`) |
