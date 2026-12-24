@@ -236,13 +236,6 @@ function OrbitList.buildHeader(o)
             pushRight(chip)
         end
     end
-    if o.on_stock then
-        pushRight(Theme.pill{
-            palette = p, hits = hits, h = 32, s = 12, pad_x = 10,
-            label = _("Stock…"), kind = "soft",
-            action = { kind = "stock" },
-        })
-    end
     pushRight(Theme.pill{
         palette = p, hits = hits, h = 34, w = px(34), kind = "ghost",
         icon = "orbit.close", icon_size = 18,
@@ -446,7 +439,6 @@ function Sheet:build(repack, reset_page)
         title_widget = title_widget,
         badge = badge,
         extra_chips = extra_chips,
-        on_stock = self.on_stock,
         palette = p,
         hits = self.hits,
         inner_w = inner,
@@ -614,10 +606,6 @@ function Sheet:onTap(_args, ges)
     if not action then return true end
     if action.kind == "close" then
         self:close()
-    elseif action.kind == "stock" then
-        local cb = self.on_stock
-        self:close(true)
-        if cb then cb(self) end
     elseif action.kind == "page" then
         self:turn(action.d)
     elseif self.on_action then

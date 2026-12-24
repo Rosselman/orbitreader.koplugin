@@ -1751,10 +1751,10 @@ end
 print("orbitreader smoke suite")
 
 -- ---------------------------------------------------------------- meta & guard
-test("Meta: _meta.lua exposes name and v1.3.1 version", function()
+test("Meta: _meta.lua exposes name and v1.3.2 version", function()
     local meta = dofile("orbitreader.koplugin/_meta.lua")
     eq(meta.name, "orbitreader")
-    eq(meta.version, "1.3.1")
+    eq(meta.version, "1.3.2")
     truthy(type(meta.fullname) == "string" and meta.fullname ~= "")
     truthy(type(meta.description) == "string" and meta.description ~= "")
 end)
@@ -3456,8 +3456,7 @@ test("Highlight: handoffs (Copy, Define, Note, Translate, overflow 3rd-party, St
     card:paintTo(newBB(), 0, 0)
     truthy(tapHit(card, "overflow"))
     card:paintTo(newBB(), 0, 0)
-    truthy(tapHit(card, "stock"))
-    eq(count("stock_hl_menu"), 1)
+    eq(tapHit(card, "stock"), false, "no Stock button on Highlight overflow")
     ui.highlight:clear()
 end)
 
@@ -3666,14 +3665,14 @@ test("Dict: Wikipedia interception, image bb/hi_bb cleanup, Stock escape & dual 
     dp:onClose()
     truthy(bb_freed and hi_freed, "Wikipedia im.bb and im.hi_bb freed")
 
-    -- Stock escape hatch delegates to original showDict.
+    -- No Stock escape button on Dict overflow.
     ui.dictionary:onLookupWord("test", false)
     dp = OrbitDict.current(ui)
     dp:paintTo(newBB(), 0, 0)
     truthy(tapHit(dp, "overflow"))
     dp:paintTo(newBB(), 0, 0)
-    truthy(tapHit(dp, "stock"))
-    eq(count("stock_show_dict", function(e) return e[1] == "dict" end), 1)
+    eq(tapHit(dp, "stock"), false, "no Stock button on Dict overflow")
+    dp:onClose()
 
     -- Disable restores both instances cleanly.
     plugin:setSetting("dict_sheet", false); plugin:onSettingChanged("dict_sheet")
@@ -3834,22 +3833,10 @@ test("ToC: lazy fillToc, handmade shadow, unmutated raw entries, collapse/expand
     eq(#ui.link.location_stack, 1, "single location_stack push (no double push)")
     truthy(plugin.origin ~= nil and plugin.origin.page == 10, "OrbitOverlay origin recorded")
 
-    -- Stock… escape hatch survives showTocDialog/searchToc re-entry until genuine close.
+    -- No Stock… escape button on OrbitToc header.
     ui.toc:onShowToc()
     s = OrbitToc.current(ui); s:paintTo(newBB(), 0, 0)
-    clearLog()
-    truthy(tapSheetHit(s, "stock"))
-    eq(count("showtoc"), 1, "opened stock ToC")
-    -- Simulate internal showTocDialog rebuild: close_callback() then immediate onShowToc().
-    ui.toc.toc_menu.close_callback()
-    ui.toc:onShowToc()
-    eq(OrbitToc.current(ui), nil, "re-entry stayed in stock")
-    eq(count("showtoc"), 2)
-    -- Genuine close clears stock_session after scheduled delay.
-    ui.toc.toc_menu.close_callback()
-    UIManager:runScheduled()
-    ui.toc:onShowToc()
-    truthy(OrbitToc.current(ui) ~= nil, "returned to OrbitToc after stock closed")
+    eq(tapSheetHit(s, "stock"), false, "no Stock button on OrbitToc header")
     OrbitToc.close(ui)
 
     -- Disable restores exact rawget slot.
@@ -5527,16 +5514,29 @@ test("v1.3.1: ClassLoader.loadClass OnyxColor JNI, clamped slider thumb, no raw 
     local ui = makeUI()
     local plugin = newPlugin(ui)
     plugin:setSetting("frontlight_driver", "auto")
+    OrbitFrontlight._hidden_api_probe = function()
+        return { policy = 1, dc_unlocked = true, can_write_settings = false }
+    end
     local st = OrbitFrontlight.getState(ui, plugin)
-    eq(jni_log.loaded[1], "org.koreader.launcher.device.lights.OnyxColorController", "dot-separated OnyxColorController loaded first in auto mode")
+    eq(jni_log.loaded[1], "org.koreader.launcher.device.lights.OnyxCtmController", "auto skips legacy OnyxColorController and loads OnyxCtmController first")
     truthy(jni_log.global_refs >= 2, "class and instance promoted to global refs")
     truthy(jni_log.local_dels >= 2, "temporary local refs deleted")
-    eq(st.driver, "onyx_color", "auto mode unified onto onyx_color")
-    truthy(st.available and st.has_warmth, "warmth unlocked via OnyxColorController")
+    eq(st.driver, "onyx_ctm", "auto mode unified onto onyx_ctm")
+    truthy(st.available and st.has_warmth, "warmth unlocked via OnyxCtmController")
     eq(OrbitFrontlight.setBrightnessPct(ui, plugin, 50), true)
     eq(jni_log.set_b, 128, "(Activity, int) signature called cleanly")
     eq(OrbitFrontlight.setWarmthPct(ui, plugin, 100), true)
     eq(jni_log.set_w, 255, "(int) signature called cleanly")
+
+    -- Hidden-API policy blocked (-1 / dc_unlocked = false) -> warmth_blocked + clean hint, no legacy fallback!
+    OrbitFrontlight._clearCache()
+    OrbitFrontlight._hidden_api_probe = function()
+        return { policy = -1, dc_unlocked = false, can_write_settings = false }
+    end
+    local blocked_st = OrbitFrontlight.getState(ui, plugin)
+    eq(blocked_st.warmth_blocked, true, "blocked hidden_api_policy flagged warmth_blocked")
+    truthy(blocked_st.hint and blocked_st.hint:find("hidden_api_policy 1", 1, true) ~= nil, "clean hidden_api_policy hint surfaced")
+    OrbitFrontlight._hidden_api_probe = nil
 
     -- 3. Zero raw Lua stack traces or `.lua:` paths appear in rendered Frontlight card.
     OrbitFrontlight._clearCache()
@@ -5588,7 +5588,35 @@ test("v1.3.1: ClassLoader.loadClass OnyxColor JNI, clamped slider thumb, no raw 
         end
     end
     truthy(has_bo and has_night_pill and has_wifi_pill, "Device pill grid + BookOrbit pill present")
+    -- v1.3.2: NO This book or Sync in OrbitSysMenu, and OrbitReader Settings is ALWAYS present
+    -- even when missing from KOReader's tab_item_table!
+    local has_or_settings = false
+    for _, h in ipairs(sm.hits) do
+        local a = h.action
+        if a then
+            truthy(a.kind ~= "bo_thisbook" and a.kind ~= "bo_sync", "no This book / Sync in OrbitSysMenu")
+            if a.kind == "curated" and a.label == "OrbitReader Settings" then has_or_settings = true end
+        end
+    end
+    truthy(has_or_settings, "OrbitReader Settings always present on Device tab")
     sm:close()
+
+    -- Full source scan: zero user-facing "Stock" / "Stock…" button labels anywhere in orbitreader.koplugin/*.lua.
+    local ls = io.popen("ls -1 orbitreader.koplugin/*.lua")
+    if ls then
+        for path in ls:lines() do
+            local f = io.open(path, "rb")
+            if f then
+                local src = f:read("*a")
+                f:close()
+                truthy(not src:find('label%s*=%s*_%(?%s*"[Ss]tock'), "no Stock label in " .. path)
+                truthy(not src:find('kind%s*=%s*"stock"'), "no stock action kind in " .. path)
+                truthy(not src:find("on_stock%s*="), "no on_stock prop in " .. path)
+            end
+        end
+        ls:close()
+    end
+
     eq(gsettings_writes, 0)
 end)
 

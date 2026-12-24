@@ -47,16 +47,20 @@ local OrbitFrontlight = {}
 -- Optional injectable hooks for deterministic offline tests.
 OrbitFrontlight._jni_bridge = nil -- function(class_key) -> controller table | nil, err
 OrbitFrontlight._is_onyx_fn = nil -- function() -> boolean
+OrbitFrontlight._hidden_api_probe = nil -- function() -> { policy = int, dc_unlocked = bool, can_write_settings = bool }
 
 local ONYX_CLASSES = {
-    onyx_color = "org.koreader.launcher.device.lights.OnyxColorController",
-    onyx_warmth = "org.koreader.launcher.device.lights.OnyxWarmthController",
+    onyx_ctm = "org.koreader.launcher.device.lights.OnyxCtmController",
     onyx_sdk = "org.koreader.launcher.device.lights.OnyxSdkLightsController",
+    onyx_warmth = "org.koreader.launcher.device.lights.OnyxWarmthController",
+    onyx_adb = "org.koreader.launcher.device.lights.OnyxAdbLightsController",
+    onyx_color = "org.koreader.launcher.device.lights.OnyxColorController", -- legacy Nova 3 Color cold-only sysfs
 }
-local ONYX_AUTO_ORDER = { "onyx_color", "onyx_warmth", "onyx_sdk" }
+-- Legacy cold-only OnyxColorController is intentionally excluded from auto probing.
+local ONYX_AUTO_ORDER = { "onyx_ctm", "onyx_sdk", "onyx_warmth", "onyx_adb" }
 local ONYX_DEVICE_CONTROLLER = "android.onyx.hardware.DeviceController"
 
-local HIDDEN_API_HINT = _('Run "adb shell settings put global hidden_api_policy 1" to unlock Boox warmth.')
+local HIDDEN_API_HINT = _('Run "adb shell settings put global hidden_api_policy 1" via USB to unlock Boox frontlight.')
 
 local states = setmetatable({}, { __mode = "k" })
 local open_cards = setmetatable({}, { __mode = "k" })
@@ -666,6 +670,80 @@ function OrbitFrontlight._clearCache()
     jni_cache = {}
 end
 
+--- Probes Android `Settings$Global.hidden_api_policy`, direct
+--- `android.onyx.hardware.DeviceController` accessibility, and
+--- `Settings$System.canWrite(activity)` to detect silent Kotlin `*OrNull`
+--- reflection denials on Android 11+ Boox devices.
+local function probeHiddenApiAndDeviceController()
+    if OrbitFrontlight._hidden_api_probe then
+        local ok, res = pcall(OrbitFrontlight._hidden_api_probe)
+        if ok and type(res) == "table" then return res end
+    end
+    local info = { policy = -1, dc_unlocked = false, can_write_settings = false }
+    local ok_a, is_android = pcall(function() return Device.isAndroid and Device:isAndroid() == true end)
+    if not (ok_a and is_android) then return info end
+    local ok_req, android = pcall(require, "android")
+    if not (ok_req and type(android) == "table" and android.jni and android.app and android.app.activity) then
+        return info
+    end
+    pcall(function()
+        local vm = android.app.activity.vm
+        local activity_clazz = android.app.activity.clazz
+        android.jni:context(vm, function(jni)
+            local env = jni.env[0]
+            -- 1. Settings$Global.getInt(contentResolver, "hidden_api_policy", -1)
+            local sg_cls = loadClassWithActivityLoader(jni, activity_clazz, "android.provider.Settings$Global")
+            if sg_cls and env.GetStaticMethodID and env.CallStaticIntMethod then
+                local cr = nil
+                if type(jni.callObjectMethod) == "function" then
+                    local ok_cr, res_cr = pcall(jni.callObjectMethod, jni, activity_clazz, "getContentResolver", "()Landroid/content/ContentResolver;")
+                    if ok_cr then cr = res_cr end
+                end
+                if not clearPendingException(jni) and cr then
+                    local mid = env.GetStaticMethodID(jni.env, sg_cls, "getInt", "(Landroid/content/ContentResolver;Ljava/lang/String;I)I")
+                    if not clearPendingException(jni) and mid then
+                        local key = env.NewStringUTF and env.NewStringUTF(jni.env, "hidden_api_policy") or nil
+                        if key then
+                            local v = tonumber(env.CallStaticIntMethod(jni.env, sg_cls, mid, cr, key, -1))
+                            if not clearPendingException(jni) and type(v) == "number" then
+                                info.policy = v
+                            end
+                            deleteLocalRef(jni, key)
+                        end
+                    end
+                    deleteLocalRef(jni, cr)
+                end
+                if env.DeleteGlobalRef then pcall(env.DeleteGlobalRef, jni.env, sg_cls) end
+            end
+
+            -- 2. Direct probe of android.onyx.hardware.DeviceController methods.
+            local dc_cls = loadClassWithActivityLoader(jni, activity_clazz, ONYX_DEVICE_CONTROLLER)
+            if dc_cls then
+                local methods = inspectClassMethods(jni, dc_cls)
+                if methods.setLightValue or methods.setFrontLightBrightnessValue
+                    or methods.setColdLightValue or methods.setWarmLightValue then
+                    info.dc_unlocked = true
+                end
+                if env.DeleteGlobalRef then pcall(env.DeleteGlobalRef, jni.env, dc_cls) end
+            end
+
+            -- 3. Settings$System.canWrite(activity) for OnyxAdbLightsController fallback.
+            local ss_cls = loadClassWithActivityLoader(jni, activity_clazz, "android.provider.Settings$System")
+            if ss_cls and env.GetStaticMethodID and env.CallStaticBooleanMethod then
+                local mid = env.GetStaticMethodID(jni.env, ss_cls, "canWrite", "(Landroid/content/Context;)Z")
+                if not clearPendingException(jni) and mid then
+                    local cw = env.CallStaticBooleanMethod(jni.env, ss_cls, mid, activity_clazz)
+                    if not clearPendingException(jni) then
+                        info.can_write_settings = (cw == 1 or cw == true)
+                    end
+                end
+                if env.DeleteGlobalRef then pcall(env.DeleteGlobalRef, jni.env, ss_cls) end
+            end
+        end)
+    end)
+    return info
+end
+
 local function ctrlToPct(val, min_v, max_v)
     min_v = tonumber(min_v) or 0
     max_v = tonumber(max_v) or 255
@@ -693,7 +771,7 @@ local function resolveDriver(plugin)
         return { mode = "powerd", b_kind = "powerd", powerd = pd, w_kind = pd_w and "powerd" or nil }
     end
 
-    if mode == "onyx_color" or mode == "onyx_sdk" or mode == "onyx_warmth" then
+    if mode == "onyx_ctm" or mode == "onyx_sdk" or mode == "onyx_warmth" or mode == "onyx_adb" or mode == "onyx_color" then
         local ctrl, hint = probeOnyxController(mode)
         if not ctrl then return { mode = mode, hint = hint } end
         local has_w = false
@@ -706,53 +784,73 @@ local function resolveDriver(plugin)
         return { mode = mode, b_kind = "onyx", onyx = ctrl, w_kind = has_w and "onyx" or nil }
     end
 
-    -- "auto": prefer native PowerD; on Onyx Android when PowerD lacks frontlight
-    -- OR warmth (GenericController fallback), probe OnyxColorController ->
-    -- OnyxWarmthController -> OnyxSdkLightsController -> DeviceController, and
-    -- unify both Brightness and Warmth through the matched Onyx controller.
+    -- "auto":
+    -- 1. If native PowerD supports BOTH frontlight and warmth, use native PowerD.
+    -- 2. Otherwise, on Onyx Android check hidden_api_policy / DeviceController
+    --    accessibility and probe warmth-capable Onyx controllers in order:
+    --    OnyxCtmController -> OnyxSdkLightsController -> OnyxWarmthController -> OnyxAdbLightsController.
+    --    (Legacy cold-only OnyxColorController is never auto-selected.)
     local pd, pd_w = probePowerD()
+    if pd and pd_w then
+        return { mode = "powerd", b_kind = "powerd", powerd = pd, w_kind = "powerd" }
+    end
+
     local hint = nil
+    local warmth_blocked = false
     local onyx_ctrl = nil
     local onyx_w = false
-    if (not pd or not pd_w) and isOnyxAndroid() then
+    if isOnyxAndroid() then
+        local api_info = probeHiddenApiAndDeviceController()
+        local dc_ok = api_info.dc_unlocked or api_info.policy == 1 or api_info.policy == 2
         for _i, key in ipairs(ONYX_AUTO_ORDER) do
-            local c, h = probeOnyxController(key)
-            if c then
-                onyx_ctrl = c
-                if type(c.hasWarmth) == "function" then
-                    local ok_w, hw = pcall(c.hasWarmth, c)
-                    onyx_w = ok_w and hw == true
-                else
-                    onyx_w = (c.max_warmth or 255) > (c.min_warmth or 0)
+            if key == "onyx_adb" and not api_info.can_write_settings then
+                -- Skip ADB lights controller when WRITE_SETTINGS is unavailable.
+            elseif key ~= "onyx_adb" and not dc_ok then
+                -- Reflection onto DeviceController is blocked by hidden_api_policy.
+                warmth_blocked = true
+                hint = HIDDEN_API_HINT
+            else
+                local c, h = probeOnyxController(key)
+                if c then
+                    local cw = false
+                    if type(c.hasWarmth) == "function" then
+                        local ok_w, hw = pcall(c.hasWarmth, c)
+                        cw = ok_w and hw == true
+                    else
+                        cw = (c.max_warmth or 255) > (c.min_warmth or 0)
+                    end
+                    if cw then
+                        onyx_ctrl = c
+                        onyx_w = true
+                        break
+                    end
+                elseif h then
+                    hint = h
                 end
-                break
-            elseif h then
-                hint = h
             end
         end
-        if not onyx_ctrl and not OrbitFrontlight._jni_bridge then
+        if not onyx_ctrl and dc_ok and not OrbitFrontlight._jni_bridge then
             local fb = probeDeviceControllerFallback()
-            if fb then
+            if fb and fb.hasWarmth() then
                 onyx_ctrl = fb
-                onyx_w = fb.hasWarmth()
+                onyx_w = true
             end
         end
     end
 
-    if onyx_ctrl and (not pd or (not pd_w and onyx_w)) then
-        -- Unify both Brightness and Warmth onto the Onyx controller so cold/warm channels stay synced.
+    if onyx_ctrl and onyx_w then
         return {
-            mode = onyx_ctrl.name or "onyx_color",
+            mode = onyx_ctrl.name or "onyx_ctm",
             b_kind = "onyx",
             onyx = onyx_ctrl,
-            w_kind = onyx_w and "onyx" or nil,
+            w_kind = "onyx",
         }
     end
 
     local b_kind = pd and "powerd" or nil
     local w_kind = pd_w and "powerd" or nil
     if not b_kind then
-        return { mode = "auto", hint = hint }
+        return { mode = "auto", hint = hint, warmth_blocked = warmth_blocked }
     end
     return {
         mode = "powerd",
@@ -760,6 +858,7 @@ local function resolveDriver(plugin)
         powerd = pd,
         w_kind = w_kind,
         hint = (not w_kind) and hint or nil,
+        warmth_blocked = warmth_blocked and (not w_kind),
     }
 end
 
@@ -780,6 +879,7 @@ function OrbitFrontlight.getState(ui, plugin)
             brightness_pct = 0,
             has_warmth = false,
             warmth_pct = 0,
+            warmth_blocked = drv.warmth_blocked == true,
             hint = drv.hint,
         }
     end
@@ -814,6 +914,7 @@ function OrbitFrontlight.getState(ui, plugin)
         brightness_pct = b_pct,
         has_warmth = has_w,
         warmth_pct = w_pct,
+        warmth_blocked = drv.warmth_blocked == true,
         hint = drv.hint,
     }
 end
@@ -997,7 +1098,35 @@ function OrbitFrontlight.buildInlineCard(ui, plugin, width, p, hits, tracks, opt
                 on_plus = { kind = "fl_step", target = "warmth", delta = 5, edge = 100 },
                 on_track = { kind = "fl_track", target = "warmth" },
             })
+        elseif st.warmth_blocked then
+            table.insert(rows, VerticalSpan:new{ width = px(10) })
+            table.insert(rows, Theme.sliderRow{
+                w = inner,
+                label = _("Warmth"),
+                value_text = _("Locked"),
+                frac = 0,
+                palette = p,
+                hits = {},
+                tracks = nil,
+                kind = "warmth_locked",
+                minus_enabled = false,
+                plus_enabled = false,
+            })
         end
+    elseif st.warmth_blocked then
+        table.insert(rows, VerticalSpan:new{ width = px(10) })
+        table.insert(rows, Theme.sliderRow{
+            w = inner,
+            label = _("Warmth"),
+            value_text = _("Locked"),
+            frac = 0,
+            palette = p,
+            hits = {},
+            tracks = nil,
+            kind = "warmth_locked",
+            minus_enabled = false,
+            plus_enabled = false,
+        })
     end
 
     if st.hint and st.hint ~= "" and not tostring(st.hint):find("%.lua:", 1, false) then

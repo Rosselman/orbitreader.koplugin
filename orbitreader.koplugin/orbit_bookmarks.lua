@@ -644,10 +644,6 @@ local function openSheet(ui, bm, plugin, stock_fn)
                 action = { kind = "toggle_page_bm" },
             }
         end,
-        on_stock = function()
-            local ok, err = pcall(stock_fn, bm)
-            if not ok then logger.warn("orbitreader: stock bookmarks failed:", err) end
-        end,
         measure_row_fn = function(_s, i, inner)
             local probe = buildCardRow(entries[i], inner, nil, true)
             local h = probe:getSize().h

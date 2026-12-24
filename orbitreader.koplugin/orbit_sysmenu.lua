@@ -164,24 +164,6 @@ local function ensureMenuTable(ui)
     return menu.tab_item_table or {}
 end
 
-local function frontlightStatusText()
-    local ok, powerd = pcall(Device.getPowerDevice, Device)
-    if not ok or type(powerd) ~= "table" then return "" end
-    local on = false
-    if type(powerd.isFrontlightOn) == "function" then
-        local ok_on, v = pcall(powerd.isFrontlightOn, powerd)
-        on = ok_on and v == true
-    end
-    if not on then return _("Off") end
-    local ok_i, cur = pcall(powerd.frontlightIntensity, powerd)
-    if ok_i and type(cur) == "number" and type(powerd.fl_min) == "number" and type(powerd.fl_max) == "number"
-        and powerd.fl_max > powerd.fl_min then
-        local pct = math.floor(((cur - powerd.fl_min) / (powerd.fl_max - powerd.fl_min)) * 100 + 0.5)
-        return tostring(Theme.clamp(pct, 0, 100)) .. "%"
-    end
-    return _("On")
-end
-
 local function isWifiOn()
     local ok, NetworkMgr = pcall(require, "ui/network/manager")
     if ok and type(NetworkMgr) == "table" and type(NetworkMgr.isWifiOn) == "function" then
@@ -528,6 +510,13 @@ function SysMenu:_deviceRows()
         table.insert(rows, { kind = "sys_item", icon = "orbit.globe", label = _("SSH Server"), item = ssh })
     end
     local orbit_item = findMenuItem(self.tab_item_table, "orbitreader", "OrbitReader")
+    if not (orbit_item and hasSubmenu(orbit_item)) and self.plugin and type(self.plugin.addToMainMenu) == "function" then
+        local tmp = {}
+        local ok_m = pcall(self.plugin.addToMainMenu, self.plugin, tmp)
+        if ok_m and type(tmp.orbitreader) == "table" and hasSubmenu(tmp.orbitreader) then
+            orbit_item = tmp.orbitreader
+        end
+    end
     if orbit_item and hasSubmenu(orbit_item) then
         table.insert(rows, {
             kind = "curated", icon = "orbit.style", label = _("OrbitReader Settings"),
@@ -807,7 +796,7 @@ function SysMenu:build()
     end
     local v_borders = (top_only or bottom_only) and border or (2 * border)
     local inner = card_w - 2 * (pad + border)
-    local max_h = math.floor(sh * 0.85)
+    local max_h = math.floor(sh * 0.92)
     local gap = px(10)
 
     -- BookOrbit-matched header row: title + subtitle | statusCluster + close (no duplicate search icon).
@@ -865,43 +854,12 @@ function SysMenu:build()
     }
     local chrome_h = 2 * pad_v + v_borders + header:getSize().h + gap + tabs:getSize().h + gap
 
-    -- BookOrbit action pill bar (visible across tabs right below the segmented bar).
+    -- BookOrbit return pill (This book & Sync stay exclusively on OrbitOverlay).
     local bo_avail = self.plugin and self.plugin.Bridge and self.plugin.Bridge.available and self.plugin.Bridge.available(ui)
     local bo_bar = nil
-    if bo_avail then
-        local bgap = px(8)
-        local has_sync = self.plugin.Bridge.syncBook ~= nil
-        local cols = has_sync and 3 or 2
-        local bw = math.floor((inner - (cols - 1) * bgap) / cols)
-        local bo_items = {
-            Theme.pill{
-                palette = p, hits = self.hits, h = 36, w = bw, s = 12, pad_x = 8,
-                icon = "orbit.arrow-left", icon_size = 15, label = _("BookOrbit"),
-                action = { kind = "bo_dashboard" },
-            },
-            HorizontalSpan:new{ width = bgap },
-            Theme.pill{
-                palette = p, hits = self.hits, h = 36,
-                w = has_sync and bw or (inner - bw - bgap),
-                s = 12, pad_x = 8,
-                icon = "orbit.book", icon_size = 15, label = _("This book"),
-                action = { kind = "bo_thisbook" },
-            },
-        }
-        if has_sync then
-            table.insert(bo_items, HorizontalSpan:new{ width = bgap })
-            table.insert(bo_items, Theme.pill{
-                palette = p, hits = self.hits, h = 36,
-                w = inner - 2 * bw - 2 * bgap,
-                s = 12, pad_x = 8,
-                icon = "orbit.sync", icon_size = 15, label = _("Sync"),
-                action = { kind = "bo_sync" },
-            })
-        end
-        bo_bar = hgroup(bo_items, "center")
-    elseif self.plugin and self.plugin.Bridge then
+    if bo_avail or (self.plugin and self.plugin.Bridge) then
         bo_bar = Theme.pill{
-            palette = p, hits = self.hits, h = 36, w = inner, s = 12, pad_x = 12,
+            palette = p, hits = self.hits, h = 36, w = inner, s = 13, pad_x = 12,
             icon = "orbit.arrow-left", icon_size = 15, label = _("BookOrbit"),
             action = { kind = "bo_dashboard" },
         }
@@ -1181,14 +1139,6 @@ function SysMenu:onTap(_args, ges)
     elseif a.kind == "bo_dashboard" then
         self:closeMenu()
         if self.plugin and self.plugin.Bridge then self.plugin.Bridge.openDashboard(self.ui) end
-    elseif a.kind == "bo_thisbook" then
-        self:closeMenu()
-        if self.plugin and self.plugin.Bridge then self.plugin.Bridge.openThisBook(self.ui) end
-    elseif a.kind == "bo_sync" then
-        self:closeMenu()
-        if self.plugin and self.plugin.Bridge and self.plugin.Bridge.syncBook then
-            self.plugin.Bridge.syncBook(self.ui)
-        end
     elseif a.kind == "tab" then
         self:switchMenuTab(a.index)
     elseif a.kind == "page" then

@@ -602,7 +602,6 @@ function DictPopup:buildOverflow(frame, entry, inner, gap)
         table.insert(all, { id = "_search", label = _("Search in book"), enabled = self.ui.search ~= nil, kind = "search" })
     end
     table.insert(all, { id = "_copy", label = _("Copy definition"), enabled = true, kind = "copy" })
-    table.insert(all, { id = "_stock", label = _("Stock…"), enabled = true, kind = "stock" })
 
     local per_page = 6
     local page_count = math.max(1, math.ceil(#all / per_page))
@@ -1015,20 +1014,6 @@ function DictPopup:onAction(action)
         end
         self.overflow = false
         self:refresh(true)
-    elseif kind == "stock" then
-        local saved = {
-            mod_self = frame.mod_self,
-            word = frame.word,
-            results = frame.results,
-            boxes = frame.boxes,
-            link = frame.link,
-            cb = frame.dict_close_callback,
-        }
-        -- Transfer results ownership (avoid freeing Wikipedia images needed by stock popup).
-        frame.results = nil
-        frame.dict_close_callback = nil
-        self:onClose(true)
-        OrbitDict.openStock(self.ui, saved.mod_self, saved.word, saved.results, saved.boxes, saved.link, saved.cb)
     end
 end
 

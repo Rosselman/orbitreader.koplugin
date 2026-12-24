@@ -490,9 +490,6 @@ function HighlightCard:collectOverflowActions()
     end
 
     if temp_sel then hl.selected_text = prev_sel end
-
-    -- Guarantee a Stock… escape hatch at the end.
-    table.insert(items, { kind = "stock", label = _("Stock…"), enabled = true })
     return items
 end
 
@@ -533,8 +530,7 @@ function HighlightCard:buildOverflow(inner, gap)
             local entry = all[i + c]
             if entry then
                 if c == 1 then table.insert(pair, HorizontalSpan:new{ width = gap }) end
-                local action = entry.kind == "stock" and { kind = "stock" }
-                    or { kind = "hl_button", key = entry.key, callback = entry.callback }
+                local action = { kind = "hl_button", key = entry.key, callback = entry.callback }
                 table.insert(pair, Theme.pill{
                     palette = p, hits = hits, h = 38, w = col_w, s = 13, pad_x = 10,
                     label = entry.label, enabled = entry.enabled, action = action,
@@ -852,10 +848,6 @@ function HighlightCard:onAction(action)
             if not ok then logger.warn("orbitreader: highlight button failed:", err) end
         end
         if temp and not hl.hold_pos then hl.selected_text = nil end
-    elseif kind == "stock" then
-        self:ensureTempSelection()
-        self:closeQuiet()
-        OrbitHighlight.openStock(ui, idx)
     end
 end
 

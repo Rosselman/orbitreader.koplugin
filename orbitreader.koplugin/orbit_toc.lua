@@ -254,11 +254,6 @@ local function openSheet(ui, toc, plugin, st, stock_fn)
             return 1
         end,
         empty_text = _("No table of contents"),
-        on_stock = function()
-            st.stock_session = true
-            local ok, err = pcall(stock_fn, toc)
-            if not ok then logger.warn("orbitreader: stock toc failed:", err) end
-        end,
         build_row_fn = function(_s, i, inner, hits)
             local e = visible[i]
             local is_active = active_raw ~= nil and e.raw_idx == active_raw

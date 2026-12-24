@@ -440,11 +440,6 @@ local function openResultsSheet(ui, rs, plugin, st, not_cached, stock_fn)
                 action = { kind = "edit_query" },
             }
         end,
-        on_stock = function()
-            st.bypass_once = true
-            local ok, err = pcall(stock_fn, rs, true)
-            if not ok then logger.warn("orbitreader: stock search results failed:", err) end
-        end,
         build_row_fn = function(_s, i, inner, hits)
             local item = current_list[i]
             local page_lbl, chapter = itemPageAndChapter(ui, item)
