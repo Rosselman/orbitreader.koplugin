@@ -73,7 +73,26 @@ local HIDDEN_API_HINT = _('Run "adb shell settings put global hidden_api_policy 
 local states = setmetatable({}, { __mode = "k" })
 local open_cards = setmetatable({}, { __mode = "k" })
 local last_nonzero_pct = setmetatable({}, { __mode = "k" }) -- ui -> 1..100
+local last_b_step_map = setmetatable({}, { __mode = "k" })  -- ui -> 1..b_steps
+local last_w_step_map = setmetatable({}, { __mode = "k" })  -- ui -> 0..w_steps
 local jni_cache = {} -- class_key -> { ctrl = table, err = string }
+local _op_seq = 0
+local _pending_restore_task = nil
+
+local function cancelPendingRestore()
+    if _pending_restore_task then
+        if UIManager and type(UIManager.unschedule) == "function" then
+            pcall(UIManager.unschedule, UIManager, _pending_restore_task)
+        end
+        _pending_restore_task = nil
+    end
+end
+
+local function bumpOpSeq()
+    _op_seq = _op_seq + 1
+    cancelPendingRestore()
+    return _op_seq
+end
 
 -- Ensure `jvalue` union is defined for LuaJIT FFI `Call*MethodA`.
 local has_ffi, ffi = pcall(require, "ffi")
@@ -117,18 +136,61 @@ local function getDriverSetting(plugin)
     return "auto"
 end
 
-local function cacheLastNonzero(ui, plugin, pct)
+local function cacheLastNonzero(ui, plugin, pct, b_step)
     if type(pct) == "number" and pct > 0 then
         local c = clampPct(pct)
         if ui then last_nonzero_pct[ui] = c end
-        if plugin then plugin._fl_last_nonzero = c end
+        if plugin then
+            plugin._fl_last_nonzero = c
+            if plugin.settings and type(plugin.settings.saveSetting) == "function" then
+                pcall(plugin.settings.saveSetting, plugin.settings, "orbit_frontlight_last_pct", c)
+            end
+        end
+    end
+    if type(b_step) == "number" and b_step > 0 then
+        local s = round(b_step)
+        if ui then last_b_step_map[ui] = s end
+        if plugin then
+            plugin._fl_last_b_step = s
+            if plugin.settings and type(plugin.settings.saveSetting) == "function" then
+                pcall(plugin.settings.saveSetting, plugin.settings, "orbit_frontlight_last_step", s)
+            end
+        end
+    end
+end
+
+local function cacheLastWarmthStep(ui, plugin, w_step)
+    if type(w_step) == "number" and w_step >= 0 then
+        local s = round(w_step)
+        if ui then last_w_step_map[ui] = s end
+        if plugin then
+            plugin._fl_last_w_step = s
+        end
     end
 end
 
 local function readLastNonzero(ui, plugin)
-    local v = (plugin and plugin._fl_last_nonzero) or (ui and last_nonzero_pct[ui])
+    local v = (plugin and plugin._fl_last_nonzero)
+        or (ui and last_nonzero_pct[ui])
+        or (plugin and plugin.settings and type(plugin.settings.readSetting) == "function"
+            and plugin.settings:readSetting("orbit_frontlight_last_pct"))
     if type(v) == "number" and v > 0 then return clampPct(v) end
     return 40
+end
+
+local function readLastBStep(ui, plugin)
+    local v = (plugin and plugin._fl_last_b_step)
+        or (ui and last_b_step_map[ui])
+        or (plugin and plugin.settings and type(plugin.settings.readSetting) == "function"
+            and plugin.settings:readSetting("orbit_frontlight_last_step"))
+    if type(v) == "number" and v > 0 then return round(v) end
+    return nil
+end
+
+local function readLastWStep(ui, plugin)
+    local v = (plugin and plugin._fl_last_w_step) or (ui and last_w_step_map[ui])
+    if type(v) == "number" and v >= 0 then return round(v) end
+    return nil
 end
 
 local function broadcastFlChanged()
@@ -1432,7 +1494,7 @@ local function getStateInner(ui, plugin)
             end
         end
     end
-    if is_on and b_pct > 0 then cacheLastNonzero(ui, plugin, b_pct) end
+    if is_on and b_pct > 0 then cacheLastNonzero(ui, plugin, b_pct, b_step) end
 
     if drv.w_kind == "powerd" then
         has_w = true
@@ -1447,7 +1509,10 @@ local function getStateInner(ui, plugin)
         if ok_w and type(hw) == "number" then
             has_w = true
             w_pct = ctrlToPct(hw, min_w, max_w)
-            if w_steps then w_step = Theme.clamp(round(hw - min_w), 0, w_steps) end
+            if w_steps then
+                w_step = Theme.clamp(round(hw - min_w), 0, w_steps)
+                cacheLastWarmthStep(ui, plugin, w_step)
+            end
         end
     end
     return {
@@ -1483,6 +1548,7 @@ function OrbitFrontlight.getState(ui, plugin)
 end
 
 local function setBrightnessPctInner(ui, plugin, pct)
+    bumpOpSeq()
     local drv = resolveDriver(plugin)
     pct = clampPct(pct)
     if drv.b_kind == "powerd" then
@@ -1491,13 +1557,21 @@ local function setBrightnessPctInner(ui, plugin, pct)
         return ok
     elseif drv.b_kind == "onyx" and drv.onyx then
         local ok, err = pcall(function()
-            if pct > 0 then cacheLastNonzero(ui, plugin, pct) end
-            if drv.onyx.is_ctm_mixed and type(drv.onyx.setMixedState) == "function" then
-                local _b, cur_w = drv.onyx:getMixedState()
-                drv.onyx:setMixedState(pct, cur_w)
+            local c = drv.onyx
+            local min_b = c.min_brightness or 0
+            local max_b = c.max_brightness or 255
+            local span_b = max_b - min_b
+            if c.is_ctm_mixed and type(c.setMixedState) == "function" then
+                if pct > 0 then cacheLastNonzero(ui, plugin, pct) end
+                local _b, cur_w = c:getMixedState()
+                c:setMixedState(pct, cur_w)
             else
-                local hw = pctToCtrl(pct, drv.onyx.min_brightness, drv.onyx.max_brightness)
-                drv.onyx:setBrightness(hw)
+                local hw = pctToCtrl(pct, min_b, max_b)
+                if pct > 0 then
+                    local s = (span_b >= 1 and span_b <= 64) and (hw - min_b) or nil
+                    cacheLastNonzero(ui, plugin, pct, s)
+                end
+                c:setBrightness(hw)
             end
             broadcastFlChanged()
         end)
@@ -1514,7 +1588,7 @@ function OrbitFrontlight.setBrightnessPct(ui, plugin, pct)
 end
 
 local function setWarmthPctInner(ui, plugin, pct)
-    local _ = ui
+    bumpOpSeq()
     local drv = resolveDriver(plugin)
     pct = clampPct(pct)
     if drv.w_kind == "powerd" then
@@ -1523,13 +1597,19 @@ local function setWarmthPctInner(ui, plugin, pct)
         return ok
     elseif drv.w_kind == "onyx" and drv.onyx then
         local ok, err = pcall(function()
-            if drv.onyx.is_ctm_mixed and type(drv.onyx.setMixedState) == "function" then
-                local cur_b = drv.onyx:getMixedState()
+            local c = drv.onyx
+            if c.is_ctm_mixed and type(c.setMixedState) == "function" then
+                local cur_b = c:getMixedState()
                 if cur_b <= 0 then cur_b = readLastNonzero(ui, plugin) end
-                drv.onyx:setMixedState(cur_b, pct)
+                c:setMixedState(cur_b, pct)
             else
-                local hw = pctToCtrl(pct, drv.onyx.min_warmth, drv.onyx.max_warmth)
-                drv.onyx:setWarmth(hw)
+                local min_w = c.min_warmth or 0
+                local max_w = c.max_warmth or 255
+                local hw = pctToCtrl(pct, min_w, max_w)
+                if (max_w - min_w) >= 1 and (max_w - min_w) <= 64 then
+                    cacheLastWarmthStep(ui, plugin, hw - min_w)
+                end
+                c:setWarmth(hw)
             end
             broadcastFlChanged()
         end)
@@ -1547,9 +1627,38 @@ end
 
 function OrbitFrontlight.turnOff(ui, plugin)
     local ok, res = pcall(function()
+        bumpOpSeq()
+        -- Capture live raw brightness & warmth BEFORE closing the master CTM switch.
+        local drv = resolveDriver(plugin)
+        if drv.b_kind == "onyx" and drv.onyx then
+            local c = drv.onyx
+            local min_b = c.min_brightness or 0
+            local max_b = c.max_brightness or 255
+            local span_b = math.max(1, max_b - min_b)
+            local ok_b, cur_b = pcall(c.getBrightness, c)
+            if ok_b and type(cur_b) == "number" and cur_b > min_b then
+                local step = (span_b <= 64) and (cur_b - min_b) or nil
+                local pct = ctrlToPct(cur_b, min_b, max_b)
+                cacheLastNonzero(ui, plugin, pct, step)
+            end
+            if drv.w_kind == "onyx" then
+                local min_w = c.min_warmth or 0
+                local max_w = c.max_warmth or 255
+                local span_w = max_w - min_w
+                if span_w >= 1 and span_w <= 64 then
+                    local ok_w, cur_w = pcall(c.getWarmth, c)
+                    if ok_w and type(cur_w) == "number" then
+                        cacheLastWarmthStep(ui, plugin, Theme.clamp(round(cur_w - min_w), 0, span_w))
+                    end
+                end
+            end
+            c:setBrightness(min_b)
+            broadcastFlChanged()
+            return true
+        end
         local st = OrbitFrontlight.getState(ui, plugin)
         if st.is_on and st.brightness_pct > 0 then
-            cacheLastNonzero(ui, plugin, st.brightness_pct)
+            cacheLastNonzero(ui, plugin, st.brightness_pct, st.b_step)
         end
         return OrbitFrontlight.setBrightnessPct(ui, plugin, 0)
     end)
@@ -1558,58 +1667,140 @@ function OrbitFrontlight.turnOff(ui, plugin)
 end
 
 local function turnOnInner(ui, plugin)
+    local seq = bumpOpSeq()
     local drv = resolveDriver(plugin)
     if drv.b_kind == "powerd" then
+        local target_pct = readLastNonzero(ui, plugin)
         local ok, err = pcall(function()
             if type(drv.powerd.turnOnFrontlight) == "function" then
                 drv.powerd:turnOnFrontlight()
             end
-            if not powerdIsOn(drv.powerd) then
-                powerdSetBrightnessPct(drv.powerd, readLastNonzero(ui, plugin), ui, plugin)
-            else
-                callResumeState(drv.powerd)
-                broadcastFlChanged()
-            end
+            powerdSetBrightnessPct(drv.powerd, target_pct, ui, plugin)
         end)
         if not ok then logger.warn("orbitreader: powerd turnOn failed:", err) end
-        return ok
+        return ok, nil, target_pct
     elseif drv.b_kind == "onyx" and drv.onyx then
-        local ok, err = pcall(function()
-            local target = readLastNonzero(ui, plugin)
-            if type(drv.onyx.openGate) == "function" then
-                pcall(drv.onyx.openGate, drv.onyx)
+        local c = drv.onyx
+        local min_b = c.min_brightness or 0
+        local max_b = c.max_brightness or 255
+        local span_b = math.max(1, max_b - min_b)
+        local is_disc_b = (span_b >= 1 and span_b <= 64)
+        local saved_step = is_disc_b and readLastBStep(ui, plugin) or nil
+        local saved_pct = readLastNonzero(ui, plugin)
+        local target_b_hw, target_b_step, target_pct
+        if is_disc_b then
+            target_b_step = Theme.clamp(
+                saved_step or math.max(1, round(saved_pct / 100 * span_b)),
+                1, span_b
+            )
+            target_b_hw = min_b + target_b_step
+            target_pct = clampPct(target_b_step / span_b * 100)
+        else
+            target_pct = saved_pct
+            target_b_hw = pctToCtrl(target_pct, min_b, max_b)
+        end
+
+        local has_w = (drv.w_kind == "onyx" and not c.is_ctm_mixed)
+        local min_w = c.min_warmth or 0
+        local max_w = c.max_warmth or 255
+        local span_w = max_w - min_w
+        local target_w_hw = nil
+        if has_w and span_w >= 1 and span_w <= 64 then
+            local ws = readLastWStep(ui, plugin)
+            if ws == nil then
+                local ok_w, cur_w = pcall(c.getWarmth, c)
+                if ok_w and type(cur_w) == "number" then
+                    ws = Theme.clamp(round(cur_w - min_w), 0, span_w)
+                end
             end
-            local hw = pctToCtrl(target, drv.onyx.min_brightness, drv.onyx.max_brightness)
-            drv.onyx:setBrightness(hw)
+            if ws ~= nil then
+                target_w_hw = min_w + Theme.clamp(round(ws), 0, span_w)
+            end
+        end
+
+        local ok, err = pcall(function()
+            if type(c.openGate) == "function" then
+                pcall(c.openGate, c)
+            end
+            -- Unconditionally write saved brightness & warmth AFTER openFrontLight
+            -- (Onyx firmware reloads Settings.System.screen_ctm_brightness on open!).
+            c:setBrightness(target_b_hw)
+            if target_w_hw ~= nil then
+                pcall(c.setWarmth, c, target_w_hw)
+            end
             broadcastFlChanged()
         end)
-        if not ok then logger.warn("orbitreader: onyx turnOn failed:", err) end
-        return ok
+        if not ok then
+            logger.warn("orbitreader: onyx turnOn failed:", err)
+            return false
+        end
+
+        -- Schedule a single sequence-guarded 80ms post-wake re-assert in case Onyx IPC
+        -- overwrites channel 7/6 asynchronously after openFrontLight returns.
+        if UIManager and type(UIManager.scheduleIn) == "function" then
+            local task
+            task = function()
+                if _pending_restore_task == task then _pending_restore_task = nil end
+                if _op_seq ~= seq then return end
+                pcall(function()
+                    local corrected = false
+                    local ok_rb, rb = pcall(c.getBrightness, c)
+                    if ok_rb and rb ~= target_b_hw then
+                        c:setBrightness(target_b_hw)
+                        corrected = true
+                    end
+                    if target_w_hw ~= nil then
+                        local ok_rw, rw = pcall(c.getWarmth, c)
+                        if ok_rw and rw ~= target_w_hw then
+                            pcall(c.setWarmth, c, target_w_hw)
+                            corrected = true
+                        end
+                    end
+                    if corrected then
+                        broadcastFlChanged()
+                        local card = ui and open_cards[ui]
+                        if card and not card._closed and type(card.rebuild) == "function" then
+                            card:rebuild({
+                                is_on = true,
+                                b_step = target_b_step,
+                                b_pct = target_pct,
+                            })
+                        end
+                    end
+                end)
+            end
+            _pending_restore_task = task
+            pcall(UIManager.scheduleIn, UIManager, 0.08, task)
+        end
+        return true, target_b_step, target_pct
     end
     return false
 end
 
 function OrbitFrontlight.turnOn(ui, plugin)
-    local ok, res = pcall(turnOnInner, ui, plugin)
+    local ok, res, b_step, b_pct = pcall(turnOnInner, ui, plugin)
     if not ok then logger.warn("orbitreader: turnOn failed:", res); return false end
-    return res == true
+    return res == true, b_step, b_pct
 end
 
 function OrbitFrontlight.toggle(ui, plugin)
-    local ok, res = pcall(function()
+    local ok, res, now_on, b_step, b_pct = pcall(function()
         local st = OrbitFrontlight.getState(ui, plugin)
-        if not st.available then return false end
+        if not st.available then return false, false end
         if st.is_on then
-            return OrbitFrontlight.turnOff(ui, plugin)
+            local off_ok = OrbitFrontlight.turnOff(ui, plugin)
+            return off_ok, false, 0, 0
         end
-        return OrbitFrontlight.turnOn(ui, plugin)
+        local on_ok, r_step, r_pct = OrbitFrontlight.turnOn(ui, plugin)
+        return on_ok, true, r_step, r_pct
     end)
     if not ok then logger.warn("orbitreader: toggle failed:", res); return false end
-    return res == true
+    return res == true, now_on, b_step, b_pct
 end
 
 function OrbitFrontlight.setBrightnessStep(ui, plugin, step)
     local ok, res = pcall(function()
+        bumpOpSeq()
         local drv = resolveDriver(plugin)
         if drv.b_kind ~= "onyx" or not drv.onyx then
             return OrbitFrontlight.setBrightnessPct(ui, plugin, step)
@@ -1620,7 +1811,7 @@ function OrbitFrontlight.setBrightnessStep(ui, plugin, step)
         local steps = math.max(1, max_b - min_b)
         local s = Theme.clamp(round(tonumber(step) or 0), 0, steps)
         local pct = clampPct(s / steps * 100)
-        if s > 0 then cacheLastNonzero(ui, plugin, pct) end
+        if s > 0 then cacheLastNonzero(ui, plugin, pct, s) end
         c:setBrightness(min_b + s)
         broadcastFlChanged()
         return true, s
@@ -1630,8 +1821,8 @@ function OrbitFrontlight.setBrightnessStep(ui, plugin, step)
 end
 
 function OrbitFrontlight.setWarmthStep(ui, plugin, step)
-    local _ = ui
     local ok, res = pcall(function()
+        bumpOpSeq()
         local drv = resolveDriver(plugin)
         if drv.w_kind ~= "onyx" or not drv.onyx then
             return OrbitFrontlight.setWarmthPct(ui, plugin, step)
@@ -1641,6 +1832,7 @@ function OrbitFrontlight.setWarmthStep(ui, plugin, step)
         local max_w = c.max_warmth or 255
         local steps = math.max(1, max_w - min_w)
         local s = Theme.clamp(round(tonumber(step) or 0), 0, steps)
+        cacheLastWarmthStep(ui, plugin, s)
         c:setWarmth(min_w + s)
         broadcastFlChanged()
         return true
@@ -2150,8 +2342,16 @@ function LightCard:onTap(_args, ges)
     if a.kind == "fl_close" then
         self:close()
     elseif a.kind == "fl_toggle" then
-        OrbitFrontlight.toggle(self.ui, self.plugin)
-        self:refresh()
+        local ok, now_on, r_step, r_pct = OrbitFrontlight.toggle(self.ui, self.plugin)
+        if ok then
+            if now_on == false then
+                self:rebuild({ is_on = false, b_pct = 0, b_step = 0 })
+            else
+                self:rebuild({ is_on = true, b_step = r_step, b_pct = r_pct })
+            end
+        else
+            self:refresh()
+        end
     elseif a.kind == "fl_step" then
         local ov = nil
         if a.target == "brightness" then

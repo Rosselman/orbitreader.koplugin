@@ -1757,10 +1757,10 @@ end
 print("orbitreader smoke suite")
 
 -- ---------------------------------------------------------------- meta & guard
-test("Meta: _meta.lua exposes name and v1.3.8 version", function()
+test("Meta: _meta.lua exposes name and v1.3.9 version", function()
     local meta = dofile("orbitreader.koplugin/_meta.lua")
     eq(meta.name, "orbitreader")
-    eq(meta.version, "1.3.8")
+    eq(meta.version, "1.3.9")
     truthy(type(meta.fullname) == "string" and meta.fullname ~= "")
     truthy(type(meta.description) == "string" and meta.description ~= "")
 end)
@@ -6574,6 +6574,196 @@ test("v1.3.8: zero array reflection / UIManager:getTime(), full OrbitOverlay+Lig
     truthy(OrbitFrontlight.current(ui) ~= nil, "Card stayed open after slider Swipe")
     card:close()
 
+    OrbitFrontlight._hidden_api_probe = nil
+    OrbitFrontlight._jni_bridge = nil
+    OrbitFrontlight._is_onyx_fn = nil
+    OrbitFrontlight._clearCache()
+    Device.isAndroid = orig_is_android
+    Device.hasNaturalLight = orig_has_nat
+    package.loaded["android"] = orig_android_mod
+    eq(gsettings_writes, 0)
+end)
+
+test("v1.3.9: Boox 32(100%)->Off->On CTM reload override, warmth preservation & 80ms async restore/cancel", function()
+    reset()
+    OrbitFrontlight._clearCache()
+    OrbitFrontlight._jni_bridge = nil
+    OrbitFrontlight._is_onyx_fn = function() return true end
+    local orig_is_android = Device.isAndroid
+    local orig_has_nat = Device.hasNaturalLight
+    local orig_android_mod = package.loaded["android"]
+    Device.isAndroid = function() return true end
+    Device.hasNaturalLight = function() return false end
+
+    local ch = { [6] = 14, [7] = 20 } -- start at raw 20 (63%), warmth 14
+    local gate_on = true
+    local open_reloaded = false
+    local dc_methods = {
+        { name = "checkCTM", params = {}, ret = "boolean", mods = 8 },
+        { name = "getLightValue", params = { "int" }, ret = "int", mods = 8 },
+        { name = "setLightValue", params = { "int", "int" }, ret = "boolean", mods = 8 },
+        { name = "getMaxLightValue", params = { "int" }, ret = "int", mods = 8 },
+        { name = "openFrontLight", params = { "int" }, ret = "boolean", mods = 8 },
+        { name = "closeFrontLight", params = { "int" }, ret = "boolean", mods = 8 },
+        { name = "isLightOn", params = { "Context", "int" }, ret = "boolean", mods = 8 },
+    }
+    local fake_env = {
+        ExceptionCheck = function() return 0 end,
+        ExceptionClear = function() end,
+        PushLocalFrame = function() return 0 end,
+        PopLocalFrame = function() return nil end,
+        DeleteLocalRef = function() end,
+        NewGlobalRef = function(_, r) return { _global = true, payload = r.payload } end,
+        DeleteGlobalRef = function() end,
+        NewStringUTF = function(_, s) return { payload = { jstr = s } } end,
+        GetStringUTFChars = function(_, j) return j.payload.jstr end,
+        ReleaseStringUTFChars = function() end,
+        GetArrayLength = function(_, arr) return #arr.payload end,
+        GetObjectArrayElement = function(_, arr, i) return { payload = arr.payload[i + 1] } end,
+        GetObjectClass = function(_, obj) return { payload = { cls_of = obj.payload } } end,
+        GetMethodID = function(_, _cls, name) return { m = name, is_static = false } end,
+        GetStaticMethodID = function(_, _cls, name) return { m = "static_" .. name, is_static = true } end,
+        FromReflectedMethod = function(_, m_obj)
+            local p = m_obj.payload
+            local is_st = (math.floor((p.mods or 0) / 8) % 2) == 1
+            return { m = "ref_" .. p.name, is_static = is_st }
+        end,
+        GetIntArrayRegion = function() error("GetIntArrayRegion forbidden!") end,
+        CallObjectMethodA = function(_, target, mid, jargs)
+            local p = target.payload
+            if mid.m == "getClassLoader" then return { payload = { loader = true } } end
+            if mid.m == "loadClass" then return { payload = { java_class = jargs[0].l.payload.jstr } } end
+            if mid.m == "getMethods" then return { payload = dc_methods } end
+            if mid.m == "getDeclaredMethods" then return { payload = {} } end
+            if mid.m == "getName" then return { payload = { jstr = (type(p) == "string") and p or p.name } } end
+            if mid.m == "getParameterTypes" then return { payload = p.params } end
+            if mid.m == "getReturnType" then return { payload = { name = p.ret } } end
+            return nil
+        end,
+        CallIntMethodA = function(_, target, mid)
+            if mid.m == "getModifiers" then return target.payload.mods or 0 end
+            return 0
+        end,
+        CallStaticIntMethodA = function(_, _cls, mid, jargs)
+            if mid.m == "ref_getMaxLightValue" then
+                return (jargs[0].i == 6 or jargs[0].i == 7) and 32 or 0
+            elseif mid.m == "ref_getLightValue" then
+                return ch[jargs[0].i] or 0
+            end
+            return 0
+        end,
+        CallStaticBooleanMethodA = function(_, _cls, mid, jargs)
+            if mid.m == "ref_checkCTM" then return 1
+            elseif mid.m == "ref_isLightOn" then return gate_on and 1 or 0
+            elseif mid.m == "ref_openFrontLight" then
+                -- Simulate Boox firmware reloading Settings.System.screen_ctm_brightness = 30 -> raw 20 (63%)!
+                gate_on = true
+                ch[7] = 20
+                ch[6] = 0
+                open_reloaded = true
+                return 1
+            elseif mid.m == "ref_closeFrontLight" then
+                gate_on = false
+                return 1
+            elseif mid.m == "ref_setLightValue" then
+                ch[jargs[0].i] = jargs[1].i
+                return 1
+            end
+            return 0
+        end,
+    }
+    package.loaded["android"] = {
+        app = { activity = { vm = {}, clazz = { payload = { activity = true } } } },
+        prop = { manufacturer = "Onyx", model = "Tab Mini C" },
+        jni = { context = function(_, _vm, fn) return fn({ env = { [0] = fake_env } }) end },
+    }
+
+    -- Capture scheduled 0.08s callbacks cleanly.
+    local scheduled = {}
+    local orig_sched = UIManager.scheduleIn
+    local orig_unsched = UIManager.unschedule
+    UIManager.scheduleIn = function(_self, delay, fn)
+        table.insert(scheduled, { delay = delay, fn = fn, cancelled = false })
+    end
+    UIManager.unschedule = function(_self, fn)
+        for _, s in ipairs(scheduled) do
+            if s.fn == fn then s.cancelled = true end
+        end
+    end
+
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:setSetting("frontlight_driver", "auto")
+    OrbitFrontlight._hidden_api_probe = function()
+        return { policy = 1, dc_unlocked = true, can_write_settings = false }
+    end
+
+    -- 1. Move brightness from 20 (63%) to 32 (100%), open LightCard, tap [On] -> Off, tap [Off] -> On.
+    eq(OrbitFrontlight.setBrightnessStep(ui, plugin, 32), true)
+    eq(ch[7], 32)
+    eq(ch[6], 14)
+
+    local card = OrbitFrontlight.open(ui, plugin)
+    card:paintTo(newBB(), 0, 0)
+    local function findToggleCenter()
+        return hitCenter(card, "fl_toggle")
+    end
+
+    -- Tap [On] -> Off.
+    card:onTap(nil, { pos = findToggleCenter() })
+    eq(gate_on, false, "toggle turned light OFF")
+    eq(ch[7], 0)
+    eq(plugin._fl_last_b_step, 32, "pre-off captured exact step 32")
+    eq(plugin._fl_last_w_step, 14, "pre-off captured exact warmth step 14")
+
+    -- Tap [Off] -> On (openFrontLight reloads 20/0, turnOn MUST unconditionally restore 32/14!).
+    open_reloaded = false
+    scheduled = {}
+    card:paintTo(newBB(), 0, 0)
+    card:onTap(nil, { pos = findToggleCenter() })
+    truthy(open_reloaded, "openFrontLight(4) ran and reloaded stale 20")
+    eq(gate_on, true)
+    eq(ch[7], 32, "turnOn restored exact step 32 (NOT stale 20 / 63%!)")
+    eq(ch[6], 14, "turnOn preserved exact warmth step 14")
+    local st_on = OrbitFrontlight.getState(ui, plugin)
+    eq(st_on.is_on, true)
+    eq(st_on.b_step, 32)
+    eq(st_on.brightness_pct, 100)
+
+    -- 2. Async wake overwrite: simulate firmware resetting channel 7 to 20 AFTER turnOn returns.
+    eq(#scheduled, 1, "single 80ms restore scheduled")
+    eq(scheduled[1].delay, 0.08)
+    ch[7] = 20
+    ch[6] = 0
+    scheduled[1].fn()
+    eq(ch[7], 32, "80ms restore re-asserted step 32 after async overwrite")
+    eq(ch[6], 14, "80ms restore re-asserted warmth step 14")
+
+    -- 3. Stale 80ms callback cancelled if user manually sets step 12 before it fires.
+    OrbitFrontlight.turnOff(ui, plugin)
+    scheduled = {}
+    OrbitFrontlight.turnOn(ui, plugin)
+    eq(#scheduled, 1)
+    local stale_cb = scheduled[1].fn
+    OrbitFrontlight.setBrightnessStep(ui, plugin, 12)
+    eq(ch[7], 12)
+    stale_cb() -- even if invoked directly after unschedule, _op_seq guards it!
+    eq(ch[7], 12, "stale 80ms callback did NOT overwrite user step 12")
+
+    -- 4. Stale 80ms callback cancelled if user turns light OFF before it fires.
+    scheduled = {}
+    OrbitFrontlight.turnOff(ui, plugin)
+    OrbitFrontlight.turnOn(ui, plugin)
+    local stale_off_cb = scheduled[1].fn
+    OrbitFrontlight.turnOff(ui, plugin)
+    eq(gate_on, false)
+    stale_off_cb()
+    eq(gate_on, false, "stale 80ms callback did NOT re-enable turned-off light")
+    eq(ch[7], 0)
+
+    card:close()
+    UIManager.scheduleIn = orig_sched
+    UIManager.unschedule = orig_unsched
     OrbitFrontlight._hidden_api_probe = nil
     OrbitFrontlight._jni_bridge = nil
     OrbitFrontlight._is_onyx_fn = nil
