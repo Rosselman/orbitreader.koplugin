@@ -249,10 +249,17 @@ function OrbitList.buildHeader(o)
         badge_w = badge_widget:getSize().w + gap
     end
 
-    local title_w_max = math.max(0, inner_w - right_w - badge_w - gap)
-    local title_widget = o.title_widget or Theme.text(o.title or "", {
-        s = 18, b = true, col = p.fg, max_w = title_w_max,
-    })
+    local title_w_max = inner_w - right_w - badge_w - gap
+    local title_widget = o.title_widget
+    if not title_widget then
+        if title_w_max >= px(8) then
+            title_widget = Theme.text(o.title or "", {
+                s = 18, b = true, col = p.fg, max_w = title_w_max,
+            })
+        else
+            title_widget = Theme.span(0)
+        end
+    end
 
     local left_items = { title_widget }
     if badge_widget then

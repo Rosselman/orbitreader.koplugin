@@ -425,8 +425,8 @@ local function openSheet(ui, bm, plugin, stock_fn)
         end
         local page_txt = Theme.text(page_lbl, { s = 12, col = p.muted })
         local lead_icon_w = is_hl and 0 or px(20)
-        local ch_max = math.max(0, content_w - menu_pill:getSize().w - page_txt:getSize().w - lead_icon_w - px(22))
-        if chapter ~= "" then
+        local ch_max = content_w - menu_pill:getSize().w - page_txt:getSize().w - lead_icon_w - px(22)
+        if chapter ~= "" and ch_max >= px(8) then
             table.insert(meta_left_parts, Theme.text(chapter, { s = 12, b = true, col = p.secondary, max_w = ch_max }))
             table.insert(meta_left_parts, HorizontalSpan:new{ width = px(8) })
         end

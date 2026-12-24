@@ -313,26 +313,36 @@ local function clearPendingException(jni)
     return false
 end
 
+local function isNullRef(ref)
+    if ref == nil or ref == false then return true end
+    if has_ffi and ffi and type(ref) == "cdata" then
+        local ok, addr = pcall(function() return tonumber(ffi.cast("uintptr_t", ref)) end)
+        if ok and addr == 0 then return true end
+    end
+    return false
+end
+
 local function deleteLocalRef(jni, ref)
     local env = jni and jni.env and jni.env[0]
-    if env and env.DeleteLocalRef and ref ~= nil then
+    if env and env.DeleteLocalRef and not isNullRef(ref) then
         pcall(env.DeleteLocalRef, jni.env, ref)
     end
 end
 
 local function deleteGlobalRef(jni, ref)
     local env = jni and jni.env and jni.env[0]
-    if env and env.DeleteGlobalRef and ref ~= nil then
+    if env and env.DeleteGlobalRef and not isNullRef(ref) then
         pcall(env.DeleteGlobalRef, jni.env, ref)
     end
 end
 
 local function jstringToLua(jni, jstr)
-    if not jstr then return nil end
+    if isNullRef(jstr) then return nil end
     local env = jni and jni.env and jni.env[0]
     if not (env and env.GetStringUTFChars) then return nil end
+    clearPendingException(jni)
     local ptr = env.GetStringUTFChars(jni.env, jstr, nil)
-    if clearPendingException(jni) or not ptr then return nil end
+    if clearPendingException(jni) or isNullRef(ptr) then return nil end
     local out = nil
     if type(ptr) == "string" then
         out = ptr
@@ -370,7 +380,7 @@ local function packJValues(typed_args)
                     elseif a.kind == "bool" then
                         slot.z = (a.value and a.value ~= 0) and 1 or 0
                     else
-                        slot.l = a.value
+                        slot.l = (not isNullRef(a.value)) and a.value or nil
                     end
                 end
                 return c_arr
@@ -397,7 +407,9 @@ end
 --- NEVER calls variadic `Call*Method` / `CallStatic*Method` (broken on arm64).
 local function jniCallA(jni, target, method_id, ret_kind, is_static, typed_args)
     local env = jni and jni.env and jni.env[0]
-    if not (env and target and method_id) then return nil, true end
+    if not env or isNullRef(target) or method_id == nil then return nil, true end
+    -- Never invoke any JNI method while a pending Java exception is uncleared (ART CheckJNI abort).
+    clearPendingException(jni)
     local jargs = packJValues(typed_args)
     local fn_name
     if is_static then
@@ -462,10 +474,11 @@ local function loadClassWithActivityLoader(jni, activity_clazz, dot_class_name)
         return nil, "ClassNotFound: " .. dot_class_name
     end
     local global_cls = loaded_cls
-    if env.NewGlobalRef then
+    if env.NewGlobalRef and not isNullRef(loaded_cls) then
+        clearPendingException(jni)
         local gref = env.NewGlobalRef(jni.env, loaded_cls)
         deleteLocalRef(jni, loaded_cls)
-        if clearPendingException(jni) or not gref then
+        if clearPendingException(jni) or isNullRef(gref) then
             return nil, "NewGlobalRef failed"
         end
         global_cls = gref
@@ -473,48 +486,101 @@ local function loadClassWithActivityLoader(jni, activity_clazz, dot_class_name)
     return global_cls, nil
 end
 
+local function safeGetMethodID(jni, cls, name, sig, is_static)
+    local env = jni and jni.env and jni.env[0]
+    if not env or isNullRef(cls) then return nil end
+    clearPendingException(jni)
+    local fn = is_static and env.GetStaticMethodID or env.GetMethodID
+    if not fn then return nil end
+    local mid = fn(jni.env, cls, name, sig)
+    if clearPendingException(jni) or not mid then return nil end
+    return mid
+end
+
+local function safeGetObjectClass(jni, obj)
+    local env = jni and jni.env and jni.env[0]
+    if not (env and env.GetObjectClass) or isNullRef(obj) then return nil end
+    clearPendingException(jni)
+    local cls = env.GetObjectClass(jni.env, obj)
+    if clearPendingException(jni) or isNullRef(cls) then return nil end
+    return cls
+end
+
+local function withLocalFrame(jni, capacity, fn)
+    local env = jni and jni.env and jni.env[0]
+    local pushed = false
+    if env and env.PushLocalFrame and env.PopLocalFrame then
+        clearPendingException(jni)
+        local ok_p, res_p = pcall(env.PushLocalFrame, jni.env, capacity or 32)
+        if ok_p and (tonumber(res_p) or -1) == 0 then pushed = true end
+    end
+    local ok, err = pcall(fn)
+    clearPendingException(jni)
+    if pushed then
+        pcall(env.PopLocalFrame, jni.env, nil)
+    end
+    if not ok then logger.warn("orbitreader: jni local frame error:", err) end
+    return ok, err
+end
+
 --- Inspects Java class methods via `getMethods()` / `getDeclaredMethods()`
 --- returning entries keyed by name with exact `param_types`, `ret_kind`,
 --- `is_static`, and `method_id` (via `FromReflectedMethod` when supported).
+--- Uses PushLocalFrame/PopLocalFrame + per-ref DeleteLocalRef to prevent
+--- ART's 512-entry JNI local-reference table overflow on DeviceController.
 local function inspectClassMethods(jni, cls, include_declared)
     local env = jni and jni.env and jni.env[0]
     local methods = {}
     if not (env and env.GetObjectClass and env.GetMethodID and env.GetArrayLength and env.GetObjectArrayElement) then
         return methods
     end
-    local function scanList(getter_name)
-        pcall(function()
-            local cls_cls = env.GetObjectClass(jni.env, cls)
-            local mid_gm = cls_cls and env.GetMethodID(jni.env, cls_cls, getter_name, "()[Ljava/lang/reflect/Method;")
-            deleteLocalRef(jni, cls_cls)
-            if clearPendingException(jni) or not mid_gm then return end
-            local arr = jniCallA(jni, cls, mid_gm, "obj", false, nil)
-            if not arr then return end
-            local count = tonumber(env.GetArrayLength(jni.env, arr)) or 0
-            for i = 0, count - 1 do
-                local m_obj = env.GetObjectArrayElement(jni.env, arr, i)
-                if clearPendingException(jni) then break end
-                if m_obj then
-                    local m_cls = env.GetObjectClass(jni.env, m_obj)
-                    local mid_name = m_cls and env.GetMethodID(jni.env, m_cls, "getName", "()Ljava/lang/String;")
-                    local mid_params = m_cls and env.GetMethodID(jni.env, m_cls, "getParameterTypes", "()[Ljava/lang/Class;")
-                    local mid_ret = m_cls and env.GetMethodID(jni.env, m_cls, "getReturnType", "()Ljava/lang/Class;")
-                    local mid_mods = m_cls and env.GetMethodID(jni.env, m_cls, "getModifiers", "()I")
-                    deleteLocalRef(jni, m_cls)
-                    if not clearPendingException(jni) and mid_name and mid_params then
-                        local jname = jniCallA(jni, m_obj, mid_name, "obj", false, nil)
-                        local mname = jstringToLua(jni, jname)
-                        deleteLocalRef(jni, jname)
+    if isNullRef(cls) then return methods end
 
-                        local params_arr = jniCallA(jni, m_obj, mid_params, "obj", false, nil)
-                        local param_types = {}
-                        if params_arr then
-                            local pc = tonumber(env.GetArrayLength(jni.env, params_arr)) or 0
+    local function scanList(getter_name)
+        withLocalFrame(jni, 64, function()
+            local cls_cls = safeGetObjectClass(jni, cls)
+            local mid_gm = safeGetMethodID(jni, cls_cls, getter_name, "()[Ljava/lang/reflect/Method;", false)
+            deleteLocalRef(jni, cls_cls)
+            if not mid_gm then return end
+            local arr = jniCallA(jni, cls, mid_gm, "obj", false, nil)
+            if isNullRef(arr) then return end
+            clearPendingException(jni)
+            local count = tonumber(env.GetArrayLength(jni.env, arr)) or 0
+            if clearPendingException(jni) or count <= 0 then
+                deleteLocalRef(jni, arr)
+                return
+            end
+            for i = 0, count - 1 do
+                withLocalFrame(jni, 32, function()
+                    clearPendingException(jni)
+                    local m_obj = env.GetObjectArrayElement(jni.env, arr, i)
+                    if clearPendingException(jni) or isNullRef(m_obj) then return end
+                    local m_cls = safeGetObjectClass(jni, m_obj)
+                    local mid_name = safeGetMethodID(jni, m_cls, "getName", "()Ljava/lang/String;", false)
+                    local mid_params = safeGetMethodID(jni, m_cls, "getParameterTypes", "()[Ljava/lang/Class;", false)
+                    local mid_ret = safeGetMethodID(jni, m_cls, "getReturnType", "()Ljava/lang/Class;", false)
+                    local mid_mods = safeGetMethodID(jni, m_cls, "getModifiers", "()I", false)
+                    deleteLocalRef(jni, m_cls)
+                    if not (mid_name and mid_params) then
+                        deleteLocalRef(jni, m_obj)
+                        return
+                    end
+                    local jname = jniCallA(jni, m_obj, mid_name, "obj", false, nil)
+                    local mname = jstringToLua(jni, jname)
+                    deleteLocalRef(jni, jname)
+
+                    local params_arr = jniCallA(jni, m_obj, mid_params, "obj", false, nil)
+                    local param_types = {}
+                    if not isNullRef(params_arr) then
+                        clearPendingException(jni)
+                        local pc = tonumber(env.GetArrayLength(jni.env, params_arr)) or 0
+                        if not clearPendingException(jni) then
                             for p_i = 0, pc - 1 do
+                                clearPendingException(jni)
                                 local p_cls = env.GetObjectArrayElement(jni.env, params_arr, p_i)
-                                if p_cls then
-                                    local pc_cls = env.GetObjectClass(jni.env, p_cls)
-                                    local mid_pn = pc_cls and env.GetMethodID(jni.env, pc_cls, "getName", "()Ljava/lang/String;")
+                                if not clearPendingException(jni) and not isNullRef(p_cls) then
+                                    local pc_cls = safeGetObjectClass(jni, p_cls)
+                                    local mid_pn = safeGetMethodID(jni, pc_cls, "getName", "()Ljava/lang/String;", false)
                                     deleteLocalRef(jni, pc_cls)
                                     local jp = mid_pn and jniCallA(jni, p_cls, mid_pn, "obj", false, nil) or nil
                                     local pname = jstringToLua(jni, jp) or "object"
@@ -523,56 +589,57 @@ local function inspectClassMethods(jni, cls, include_declared)
                                     table.insert(param_types, pname)
                                 end
                             end
-                            deleteLocalRef(jni, params_arr)
                         end
+                        deleteLocalRef(jni, params_arr)
+                    end
 
-                        local ret_kind = nil
-                        if mid_ret then
-                            local r_cls = jniCallA(jni, m_obj, mid_ret, "obj", false, nil)
-                            if r_cls then
-                                local rc_cls = env.GetObjectClass(jni.env, r_cls)
-                                local mid_rn = rc_cls and env.GetMethodID(jni.env, rc_cls, "getName", "()Ljava/lang/String;")
-                                deleteLocalRef(jni, rc_cls)
-                                local jr = mid_rn and jniCallA(jni, r_cls, mid_rn, "obj", false, nil) or nil
-                                local rname = jstringToLua(jni, jr)
-                                deleteLocalRef(jni, jr)
-                                deleteLocalRef(jni, r_cls)
-                                if rname == "void" then ret_kind = "void"
-                                elseif rname == "int" then ret_kind = "int"
-                                elseif rname == "boolean" then ret_kind = "bool"
-                                elseif rname then ret_kind = "obj" end
-                            end
-                        end
-
-                        local is_static = false
-                        if mid_mods then
-                            local mods = jniCallA(jni, m_obj, mid_mods, "int", false, nil)
-                            if type(mods) == "number" then
-                                -- java.lang.reflect.Modifier.STATIC == 8
-                                is_static = (math.floor(mods / 8) % 2) == 1
-                            end
-                        end
-
-                        local method_id = nil
-                        if env.FromReflectedMethod then
-                            local ok_frm, mid_frm = pcall(env.FromReflectedMethod, jni.env, m_obj)
-                            if ok_frm and not clearPendingException(jni) then method_id = mid_frm end
-                        end
-
-                        if mname then
-                            methods[mname] = methods[mname] or {}
-                            table.insert(methods[mname], {
-                                name = mname,
-                                param_types = param_types,
-                                param_count = #param_types,
-                                ret_kind = ret_kind,
-                                is_static = is_static,
-                                method_id = method_id,
-                            })
+                    local ret_kind = nil
+                    if mid_ret then
+                        local r_cls = jniCallA(jni, m_obj, mid_ret, "obj", false, nil)
+                        if not isNullRef(r_cls) then
+                            local rc_cls = safeGetObjectClass(jni, r_cls)
+                            local mid_rn = safeGetMethodID(jni, rc_cls, "getName", "()Ljava/lang/String;", false)
+                            deleteLocalRef(jni, rc_cls)
+                            local jr = mid_rn and jniCallA(jni, r_cls, mid_rn, "obj", false, nil) or nil
+                            local rname = jstringToLua(jni, jr)
+                            deleteLocalRef(jni, jr)
+                            deleteLocalRef(jni, r_cls)
+                            if rname == "void" then ret_kind = "void"
+                            elseif rname == "int" then ret_kind = "int"
+                            elseif rname == "boolean" then ret_kind = "bool"
+                            elseif rname then ret_kind = "obj" end
                         end
                     end
+
+                    local is_static = false
+                    if mid_mods then
+                        local mods = jniCallA(jni, m_obj, mid_mods, "int", false, nil)
+                        if type(mods) == "number" then
+                            -- java.lang.reflect.Modifier.STATIC == 8
+                            is_static = (math.floor(mods / 8) % 2) == 1
+                        end
+                    end
+
+                    local method_id = nil
+                    if env.FromReflectedMethod and not isNullRef(m_obj) then
+                        clearPendingException(jni)
+                        local ok_frm, mid_frm = pcall(env.FromReflectedMethod, jni.env, m_obj)
+                        if ok_frm and not clearPendingException(jni) then method_id = mid_frm end
+                    end
+
+                    if mname then
+                        methods[mname] = methods[mname] or {}
+                        table.insert(methods[mname], {
+                            name = mname,
+                            param_types = param_types,
+                            param_count = #param_types,
+                            ret_kind = ret_kind,
+                            is_static = is_static,
+                            method_id = method_id,
+                        })
+                    end
                     deleteLocalRef(jni, m_obj)
-                end
+                end)
             end
             deleteLocalRef(jni, arr)
         end)
@@ -602,24 +669,33 @@ local function inspectLightTypeFields(jni, cls)
         and env.GetObjectArrayElement and env.GetStaticFieldID and env.GetStaticIntField) then
         return fields
     end
-    pcall(function()
-        local cls_cls = env.GetObjectClass(jni.env, cls)
-        local mid_gf = cls_cls and env.GetMethodID(jni.env, cls_cls, "getDeclaredFields", "()[Ljava/lang/reflect/Field;")
+    if isNullRef(cls) then return fields end
+    withLocalFrame(jni, 64, function()
+        local cls_cls = safeGetObjectClass(jni, cls)
+        local mid_gf = safeGetMethodID(jni, cls_cls, "getDeclaredFields", "()[Ljava/lang/reflect/Field;", false)
         deleteLocalRef(jni, cls_cls)
-        if clearPendingException(jni) or not mid_gf then return end
+        if not mid_gf then return end
         local arr = jniCallA(jni, cls, mid_gf, "obj", false, nil)
-        if not arr then return end
+        if isNullRef(arr) then return end
+        clearPendingException(jni)
         local count = tonumber(env.GetArrayLength(jni.env, arr)) or 0
+        if clearPendingException(jni) or count <= 0 then
+            deleteLocalRef(jni, arr)
+            return
+        end
         for i = 0, count - 1 do
-            local f_obj = env.GetObjectArrayElement(jni.env, arr, i)
-            if f_obj then
-                local f_cls = env.GetObjectClass(jni.env, f_obj)
-                local mid_name = f_cls and env.GetMethodID(jni.env, f_cls, "getName", "()Ljava/lang/String;")
+            withLocalFrame(jni, 16, function()
+                clearPendingException(jni)
+                local f_obj = env.GetObjectArrayElement(jni.env, arr, i)
+                if clearPendingException(jni) or isNullRef(f_obj) then return end
+                local f_cls = safeGetObjectClass(jni, f_obj)
+                local mid_name = safeGetMethodID(jni, f_cls, "getName", "()Ljava/lang/String;", false)
                 deleteLocalRef(jni, f_cls)
                 local jname = mid_name and jniCallA(jni, f_obj, mid_name, "obj", false, nil) or nil
                 local fname = jstringToLua(jni, jname)
                 deleteLocalRef(jni, jname)
                 if fname and fname:find("LIGHT_TYPE", 1, true) then
+                    clearPendingException(jni)
                     local fid = env.GetStaticFieldID(jni.env, cls, fname, "I")
                     if not clearPendingException(jni) and fid then
                         local v = tonumber(env.GetStaticIntField(jni.env, cls, fid))
@@ -629,7 +705,7 @@ local function inspectLightTypeFields(jni, cls)
                     end
                 end
                 deleteLocalRef(jni, f_obj)
-            end
+            end)
         end
         deleteLocalRef(jni, arr)
     end)
@@ -638,17 +714,19 @@ end
 
 local function readSettingsSystemInt(jni, activity_clazz, key, default)
     local env = jni and jni.env and jni.env[0]
-    if not (env and activity_clazz and env.GetStaticMethodID and env.NewStringUTF) then return default end
+    if not (env and not isNullRef(activity_clazz) and env.GetStaticMethodID and env.NewStringUTF) then return default end
     local val = default
     local ss_cls = loadClassWithActivityLoader(jni, activity_clazz, "android.provider.Settings$System")
-    if not ss_cls then return default end
-    local act_cls = env.GetObjectClass(jni.env, activity_clazz)
-    local mid_cr = act_cls and env.GetMethodID(jni.env, act_cls, "getContentResolver", "()Landroid/content/ContentResolver;")
+    if isNullRef(ss_cls) then return default end
+    local act_cls = safeGetObjectClass(jni, activity_clazz)
+    local mid_cr = safeGetMethodID(jni, act_cls, "getContentResolver", "()Landroid/content/ContentResolver;", false)
     deleteLocalRef(jni, act_cls)
     local cr = mid_cr and jniCallA(jni, activity_clazz, mid_cr, "obj", false, nil) or nil
-    local mid_get = env.GetStaticMethodID(jni.env, ss_cls, "getInt", "(Landroid/content/ContentResolver;Ljava/lang/String;I)I")
+    local mid_get = safeGetMethodID(jni, ss_cls, "getInt", "(Landroid/content/ContentResolver;Ljava/lang/String;I)I", true)
+    clearPendingException(jni)
     local jkey = env.NewStringUTF(jni.env, key)
-    if cr and mid_get and jkey then
+    if clearPendingException(jni) then jkey = nil end
+    if not isNullRef(cr) and mid_get and not isNullRef(jkey) then
         local v, err = jniCallA(jni, ss_cls, mid_get, "int", true, {
             { kind = "obj", value = cr },
             { kind = "obj", value = jkey },
@@ -694,32 +772,7 @@ local function writeSettingsSystemInt(jni, activity_clazz, key, value)
     return ok
 end
 
-local function readIntArray(jni, jarr)
-    local env = jni and jni.env and jni.env[0]
-    if not (env and jarr and env.GetArrayLength) then return nil end
-    local ok_n, n = pcall(env.GetArrayLength, jni.env, jarr)
-    n = ok_n and tonumber(n) or 0
-    if n <= 0 then return {} end
-    if type(jarr) == "table" and type(jarr[1]) == "number" then
-        local out = {}
-        for i = 1, n do out[i] = jarr[i] end
-        return out
-    end
-    if env.GetIntArrayRegion and has_ffi and ffi then
-        local ok_b, buf = pcall(ffi.new, "int32_t[?]", n)
-        if ok_b and buf then
-            local ok_r = pcall(env.GetIntArrayRegion, jni.env, jarr, 0, n, buf)
-            if ok_r and not clearPendingException(jni) then
-                local out = {}
-                for i = 1, n do out[i] = tonumber(buf[i - 1]) or 0 end
-                return out
-            end
-        end
-    end
-    return nil
-end
-
--- ------------------------------------------- direct DeviceController (upstream OnyxSdkLightsController.kt parity)
+-- ------------------------------------------- direct DeviceController (scalar-only OnyxSdkLightsController.kt parity)
 local function createOnyxDirectController()
     local ok_a, is_android = pcall(function() return Device.isAndroid and Device:isAndroid() == true end)
     if not (ok_a and is_android) then return nil, "not android" end
@@ -776,16 +829,6 @@ local function createOnyxDirectController()
                 local v, e = jniCallA(jni, dc_cls, max_mid, max_rk or "int", true, { { kind = "int", value = t } })
                 if not e and type(v) == "number" and v > 0 then return v end
                 return nil
-            end
-
-            local function probeValuesArray(getter_name)
-                local mid = resolveStatic(getter_name, 1, "(Landroid/content/Context;)[I", "obj")
-                if not mid then return nil end
-                local jarr, e = jniCallA(jni, dc_cls, mid, "obj", true, { { kind = "obj", value = activity_clazz } })
-                if e or not jarr then return nil end
-                local vals = readIntArray(jni, jarr)
-                deleteLocalRef(jni, jarr)
-                return vals
             end
 
             -- Exact BrightnessDetector priority (OnyxSdkLightsController.kt:127-148):
@@ -846,17 +889,9 @@ local function createOnyxDirectController()
                 return
             end
 
-            -- Check optional discrete lookup tables when getMaxLightValue is missing/0.
-            local b_vals = (onyx_mode == "CTM") and probeValuesArray("getCTMBrightnessValues")
-                or (onyx_mode == "FL") and probeValuesArray("getFLBrightnessValues")
-                or probeValuesArray("getColdLightValues")
-            local w_vals = has_w and probeValuesArray("getWarmLightValues") or nil
-            if not b_max then
-                if b_vals and #b_vals > 0 then b_max = #b_vals - 1 else b_max = 255 end
-            end
-            if has_w and not w_max then
-                if w_vals and #w_vals > 0 then w_max = #w_vals - 1 else w_max = b_max end
-            end
+            -- Scalar-only ranges (matches upstream OnyxSdkLightsController.kt: no GetIntArrayRegion!).
+            if not b_max then b_max = 255 end
+            if has_w and not w_max then w_max = b_max end
 
             local function readChannel(t)
                 local v = 0
@@ -912,8 +947,6 @@ local function createOnyxDirectController()
                 b_type = b_type,
                 w_type = w_type,
                 switch_ch = switch_ch,
-                b_values = b_vals,
-                w_values = w_vals,
                 min_brightness = 0,
                 max_brightness = b_max,
                 min_warmth = 0,
@@ -1351,7 +1384,7 @@ function OrbitFrontlight.isAvailable(ui, plugin)
     return drv.b_kind ~= nil or drv.hint ~= nil
 end
 
-function OrbitFrontlight.getState(ui, plugin)
+local function getStateInner(ui, plugin)
     local drv = resolveDriver(plugin)
     if not drv.b_kind then
         return {
@@ -1416,7 +1449,23 @@ function OrbitFrontlight.getState(ui, plugin)
     }
 end
 
-function OrbitFrontlight.setBrightnessPct(ui, plugin, pct)
+function OrbitFrontlight.getState(ui, plugin)
+    local ok, res = pcall(getStateInner, ui, plugin)
+    if ok and type(res) == "table" then return res end
+    logger.warn("orbitreader: getState failed:", res)
+    return {
+        available = false,
+        driver = "error",
+        is_on = false,
+        brightness_pct = 0,
+        has_warmth = false,
+        warmth_pct = 0,
+        warmth_blocked = false,
+        hint = nil,
+    }
+end
+
+local function setBrightnessPctInner(ui, plugin, pct)
     local drv = resolveDriver(plugin)
     pct = clampPct(pct)
     if drv.b_kind == "powerd" then
@@ -1441,7 +1490,13 @@ function OrbitFrontlight.setBrightnessPct(ui, plugin, pct)
     return false
 end
 
-function OrbitFrontlight.setWarmthPct(ui, plugin, pct)
+function OrbitFrontlight.setBrightnessPct(ui, plugin, pct)
+    local ok, res = pcall(setBrightnessPctInner, ui, plugin, pct)
+    if not ok then logger.warn("orbitreader: setBrightnessPct failed:", res); return false end
+    return res == true
+end
+
+local function setWarmthPctInner(ui, plugin, pct)
     local _ = ui
     local drv = resolveDriver(plugin)
     pct = clampPct(pct)
@@ -1467,15 +1522,25 @@ function OrbitFrontlight.setWarmthPct(ui, plugin, pct)
     return false
 end
 
-function OrbitFrontlight.turnOff(ui, plugin)
-    local st = OrbitFrontlight.getState(ui, plugin)
-    if st.is_on and st.brightness_pct > 0 then
-        cacheLastNonzero(ui, plugin, st.brightness_pct)
-    end
-    return OrbitFrontlight.setBrightnessPct(ui, plugin, 0)
+function OrbitFrontlight.setWarmthPct(ui, plugin, pct)
+    local ok, res = pcall(setWarmthPctInner, ui, plugin, pct)
+    if not ok then logger.warn("orbitreader: setWarmthPct failed:", res); return false end
+    return res == true
 end
 
-function OrbitFrontlight.turnOn(ui, plugin)
+function OrbitFrontlight.turnOff(ui, plugin)
+    local ok, res = pcall(function()
+        local st = OrbitFrontlight.getState(ui, plugin)
+        if st.is_on and st.brightness_pct > 0 then
+            cacheLastNonzero(ui, plugin, st.brightness_pct)
+        end
+        return OrbitFrontlight.setBrightnessPct(ui, plugin, 0)
+    end)
+    if not ok then logger.warn("orbitreader: turnOff failed:", res); return false end
+    return res == true
+end
+
+local function turnOnInner(ui, plugin)
     local drv = resolveDriver(plugin)
     if drv.b_kind == "powerd" then
         local ok, err = pcall(function()
@@ -1507,13 +1572,23 @@ function OrbitFrontlight.turnOn(ui, plugin)
     return false
 end
 
+function OrbitFrontlight.turnOn(ui, plugin)
+    local ok, res = pcall(turnOnInner, ui, plugin)
+    if not ok then logger.warn("orbitreader: turnOn failed:", res); return false end
+    return res == true
+end
+
 function OrbitFrontlight.toggle(ui, plugin)
-    local st = OrbitFrontlight.getState(ui, plugin)
-    if not st.available then return false end
-    if st.is_on then
-        return OrbitFrontlight.turnOff(ui, plugin)
-    end
-    return OrbitFrontlight.turnOn(ui, plugin)
+    local ok, res = pcall(function()
+        local st = OrbitFrontlight.getState(ui, plugin)
+        if not st.available then return false end
+        if st.is_on then
+            return OrbitFrontlight.turnOff(ui, plugin)
+        end
+        return OrbitFrontlight.turnOn(ui, plugin)
+    end)
+    if not ok then logger.warn("orbitreader: toggle failed:", res); return false end
+    return res == true
 end
 
 function OrbitFrontlight.stepBrightness(ui, plugin, delta)
@@ -1541,7 +1616,7 @@ function OrbitFrontlight.pctFromTrackPos(track_wgt, x)
     return clampPct((x - d.x) / d.w * 100)
 end
 
-function OrbitFrontlight.showDiagnostics(ui, plugin)
+local function showDiagnosticsInner(ui, plugin)
     local st = OrbitFrontlight.getState(ui, plugin)
     local api = isOnyxAndroid() and probeHiddenApiAndDeviceController() or { policy = -1, dc_unlocked = false, can_write_settings = false }
     local lines = {
@@ -1565,13 +1640,6 @@ function OrbitFrontlight.showDiagnostics(ui, plugin)
         if type(c.isOn) == "function" then
             local ok_o, on_v = pcall(c.isOn, c)
             table.insert(lines, string.format("isOn: %s", tostring(ok_o and on_v or "err")))
-        end
-        for _, pair in ipairs({ { "b_values", c.b_values }, { "w_values", c.w_values } }) do
-            local arr = pair[2]
-            if type(arr) == "table" and #arr > 0 then
-                table.insert(lines, string.format("%s: len=%d first=%s last=%s",
-                    pair[1], #arr, tostring(arr[1]), tostring(arr[#arr])))
-            end
         end
     end
     local ok_a, is_android = pcall(function() return Device.isAndroid and Device:isAndroid() == true end)
@@ -1633,6 +1701,15 @@ function OrbitFrontlight.showDiagnostics(ui, plugin)
     local text = table.concat(lines, "\n")
     UIManager:show(InfoMessage:new{ text = text })
     return text
+end
+
+function OrbitFrontlight.showDiagnostics(ui, plugin)
+    local ok, res = pcall(showDiagnosticsInner, ui, plugin)
+    if ok then return res end
+    logger.warn("orbitreader: showDiagnostics failed:", res)
+    local fallback = "OrbitReader Frontlight Diagnostics\nError: " .. tostring(res)
+    pcall(function() UIManager:show(InfoMessage:new{ text = fallback }) end)
+    return fallback
 end
 
 -- ---------------------------------------------------------- display helpers

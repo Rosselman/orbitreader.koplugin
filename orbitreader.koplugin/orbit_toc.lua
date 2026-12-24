@@ -308,14 +308,16 @@ local function openSheet(ui, toc, plugin, st, stock_fn)
             end
 
             local lead_w = indent + slot_w + dot_w
-            local title_max = math.max(0, row_inner_w - lead_w - meta_w - gap)
-            local title_txt = Theme.text(e.title, {
-                s = (e.depth == 1) and 14 or 13,
-                b = is_active or (e.depth == 1 and e.has_children),
-                col = is_active and p.fg or ((e.depth == 1) and p.fg or p.secondary),
-                max_w = title_max,
-            })
-            table.insert(left_parts, title_txt)
+            local title_max = row_inner_w - lead_w - meta_w - gap
+            if title_max >= px(8) then
+                local title_txt = Theme.text(e.title, {
+                    s = (e.depth == 1) and 14 or 13,
+                    b = is_active or (e.depth == 1 and e.has_children),
+                    col = is_active and p.fg or ((e.depth == 1) and p.fg or p.secondary),
+                    max_w = title_max,
+                })
+                table.insert(left_parts, title_txt)
+            end
             local left_grp = hgroup(left_parts, "center")
             local spacer = math.max(0, row_inner_w - left_grp:getSize().w - meta_w)
             local row_box = Theme.RoundedBox:new{

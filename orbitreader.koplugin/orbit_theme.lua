@@ -517,13 +517,21 @@ end
 --- "serif", ...), col, max_w.
 function Theme.text(str, o)
     o = o or {}
+    local max_w = o.max_w
+    if max_w ~= nil then
+        max_w = math.floor(tonumber(max_w) or 0)
+        if max_w <= 0 then
+            -- Never pass max_width <= 0 to real KOReader TextWidget (_xtext:makeLine crashes on 0).
+            return Theme.span(0)
+        end
+    end
     local rgb = isRGB(o.col)
     local tw = TextWidget:new{
         text = tostring(str or ""),
         face = Theme.face(o.s or 14, o.kind),
         bold = o.b == true,
         fgcolor = rgb and INK.white or (o.col or INK.black),
-        max_width = o.max_w,
+        max_width = max_w,
         padding = 0,
     }
     if rgb then return ColourText:new{ line = tw, color = o.col } end
@@ -657,9 +665,19 @@ function Theme.pill(o)
         table.insert(items, Theme.icon(o.icon, px(o.icon_size or 18), { invert = active }))
     end
     if has_label then
-        if #items > 0 then table.insert(items, HorizontalSpan:new{ width = px(8) }) end
-        local max_w = o.w and math.max(0, o.w - 2 * pad - (o.icon and (px(o.icon_size or 18) + px(8)) or 0)) or nil
-        table.insert(items, Theme.text(o.label, { s = o.s or 15, b = true, col = fg, max_w = max_w }))
+        local max_w = nil
+        if o.w then
+            local avail = o.w - 2 * pad - (o.icon and (px(o.icon_size or 18) + px(8)) or 0)
+            if avail >= px(8) then
+                max_w = avail
+            else
+                has_label = false
+            end
+        end
+        if has_label then
+            if #items > 0 then table.insert(items, HorizontalSpan:new{ width = px(8) }) end
+            table.insert(items, Theme.text(o.label, { s = o.s or 15, b = true, col = fg, max_w = max_w }))
+        end
     end
     local w = o.w or math.max(h, items:getSize().w + 2 * pad)
     local pill = RoundedBox:new{

@@ -198,7 +198,13 @@ function LeftContainer:paintTo(bb, x, y)
     self[1]:paintTo(bb, x, y + math.floor((self.dimen.h - s.h) / 2))
 end
 local TextWidget = Widget:extend{ padding = 0 }
+function TextWidget:init()
+    assert(self.max_width == nil or (type(self.max_width) == "number" and self.max_width >= 1),
+        "invalid TextWidget max_width <= 0: " .. tostring(self.max_width))
+end
 function TextWidget:getSize()
+    assert(self.max_width == nil or (type(self.max_width) == "number" and self.max_width >= 1),
+        "invalid TextWidget max_width <= 0: " .. tostring(self.max_width))
     local w = #tostring(self.text) * 9
     if self.max_width then w = math.min(w, self.max_width) end
     return Geom:new{ w = w, h = 22 }
@@ -1751,10 +1757,10 @@ end
 print("orbitreader smoke suite")
 
 -- ---------------------------------------------------------------- meta & guard
-test("Meta: _meta.lua exposes name and v1.3.5 version", function()
+test("Meta: _meta.lua exposes name and v1.3.6 version", function()
     local meta = dofile("orbitreader.koplugin/_meta.lua")
     eq(meta.name, "orbitreader")
-    eq(meta.version, "1.3.5")
+    eq(meta.version, "1.3.6")
     truthy(type(meta.fullname) == "string" and meta.fullname ~= "")
     truthy(type(meta.description) == "string" and meta.description ~= "")
 end)
@@ -6124,6 +6130,260 @@ test("v1.3.5: Boox On->Off->On gate, 0% cold reset & no-duplicate OrbitReader in
     Device.screen.getHeight = orig_gh
     Device.screen.getDPI = orig_dpi
     Theme.setUserScale(1.05)
+
+    eq(gsettings_writes, 0)
+end)
+
+test("v1.3.6: ART CheckJNI local-ref/static safety (220 methods), zero GetIntArrayRegion & Overlay fault isolation", function()
+    reset()
+    -- 1. Source scan: ZERO GetIntArrayRegion( calls in orbit_frontlight.lua.
+    local f = assert(io.open("orbitreader.koplugin/orbit_frontlight.lua", "rb"))
+    local fl_src = f:read("*a")
+    f:close()
+    for line in fl_src:gmatch("[^\r\n]+") do
+        local stripped = line:gsub("%-%-.*$", "")
+        truthy(not stripped:find("GetIntArrayRegion", 1, true), "no GetIntArrayRegion in code: " .. line)
+        truthy(not stripped:find("getCTMBrightnessValues", 1, true), "no getCTMBrightnessValues probe: " .. line)
+        truthy(not stripped:find("getFLBrightnessValues", 1, true), "no getFLBrightnessValues probe: " .. line)
+        truthy(not stripped:find("getColdLightValues", 1, true), "no getColdLightValues probe: " .. line)
+        truthy(not stripped:find("getWarmLightValues", 1, true), "no getWarmLightValues probe: " .. line)
+    end
+
+    -- 2. Strict ART CheckJNI simulator with 220 dummy methods on DeviceController.
+    OrbitFrontlight._clearCache()
+    OrbitFrontlight._jni_bridge = nil
+    OrbitFrontlight._is_onyx_fn = function() return true end
+    local orig_is_android = Device.isAndroid
+    local orig_has_nat = Device.hasNaturalLight
+    local orig_android_mod = package.loaded["android"]
+    Device.isAndroid = function() return true end
+    Device.hasNaturalLight = function() return false end
+
+    local active_refs = {}
+    local ref_count = 0
+    local max_refs = 0
+    local frame_stack = {}
+    local next_ref_id = 1
+    local pending_ex = false
+    local function assertNoEx(op)
+        if pending_ex then error("ART CheckJNI abort: " .. op .. " called with pending exception") end
+    end
+    local function newLocal(payload)
+        local id = next_ref_id; next_ref_id = next_ref_id + 1
+        local r = { _local = id, payload = payload }
+        active_refs[id] = true
+        ref_count = ref_count + 1
+        if ref_count > max_refs then max_refs = ref_count end
+        if ref_count > 256 then
+            error("ART CheckJNI abort: local reference table overflow (" .. ref_count .. " > 256)")
+        end
+        if #frame_stack > 0 then
+            table.insert(frame_stack[#frame_stack], id)
+        end
+        return r
+    end
+    local function delLocal(r)
+        if r and r._local and active_refs[r._local] then
+            active_refs[r._local] = nil
+            ref_count = ref_count - 1
+        end
+    end
+
+    local ch = { [6] = 0, [7] = 24 }
+    local gate_on = true
+    local dc_methods = {
+        { name = "checkCTM", params = {}, ret = "boolean", mods = 8 },
+        { name = "getLightValue", params = { "int" }, ret = "int", mods = 8 },
+        { name = "setLightValue", params = { "int", "int" }, ret = "boolean", mods = 8 },
+        { name = "getMaxLightValue", params = { "int" }, ret = "int", mods = 8 },
+        { name = "openFrontLight", params = { "int" }, ret = "boolean", mods = 8 },
+        { name = "closeFrontLight", params = { "int" }, ret = "boolean", mods = 8 },
+        { name = "isLightOn", params = { "Context", "int" }, ret = "boolean", mods = 8 },
+    }
+    -- Add 220 dummy methods (mix of static & instance) to stress ART 512-entry LocalRef table.
+    for i = 1, 220 do
+        table.insert(dc_methods, {
+            name = "dummyMethod" .. i,
+            params = { "int", "java.lang.String" },
+            ret = (i % 2 == 0) and "void" or "int",
+            mods = (i % 3 == 0) and 8 or 0,
+        })
+    end
+
+    local function assertDispatchMatch(target, mid, want_static)
+        assertNoEx("CallMethodA")
+        if target == nil then error("ART CheckJNI abort: NULL target in JNI call") end
+        if mid == nil then error("ART CheckJNI abort: NULL jmethodID in JNI call") end
+        if mid.is_static ~= nil and mid.is_static ~= want_static then
+            error(string.format("ART CheckJNI abort: static/instance mismatch on %s (mid.is_static=%s, called_static=%s)",
+                tostring(mid.m), tostring(mid.is_static), tostring(want_static)))
+        end
+    end
+    local function forbidVariadic() error("variadic JNI forbidden on arm64") end
+    local function forbidArrayRegion() error("GetIntArrayRegion forbidden on Onyx firmware") end
+
+    local fake_env = {
+        ExceptionCheck = function() return pending_ex and 1 or 0 end,
+        ExceptionClear = function() pending_ex = false end,
+        PushLocalFrame = function(_, _cap)
+            assertNoEx("PushLocalFrame")
+            table.insert(frame_stack, {})
+            return 0
+        end,
+        PopLocalFrame = function(_, _ret)
+            local top = table.remove(frame_stack)
+            if top then
+                for _, id in ipairs(top) do
+                    if active_refs[id] then
+                        active_refs[id] = nil
+                        ref_count = ref_count - 1
+                    end
+                end
+            end
+            return nil
+        end,
+        DeleteLocalRef = function(_, r)
+            if r == nil then error("DeleteLocalRef(nil)") end
+            delLocal(r)
+        end,
+        NewGlobalRef = function(_, r)
+            assertNoEx("NewGlobalRef")
+            if r == nil then error("ART CheckJNI abort: NewGlobalRef(nil)") end
+            return { _global = true, payload = r.payload }
+        end,
+        DeleteGlobalRef = function(_, r)
+            if r == nil then error("DeleteGlobalRef(nil)") end
+        end,
+        NewStringUTF = function(_, s)
+            assertNoEx("NewStringUTF")
+            return newLocal({ jstr = s })
+        end,
+        GetStringUTFChars = function(_, j)
+            assertNoEx("GetStringUTFChars")
+            if j == nil then error("ART CheckJNI abort: GetStringUTFChars(nil)") end
+            return j.payload.jstr
+        end,
+        ReleaseStringUTFChars = function() end,
+        GetArrayLength = function(_, arr)
+            assertNoEx("GetArrayLength")
+            return #arr.payload
+        end,
+        GetObjectArrayElement = function(_, arr, i)
+            assertNoEx("GetObjectArrayElement")
+            return newLocal(arr.payload[i + 1])
+        end,
+        GetObjectClass = function(_, obj)
+            assertNoEx("GetObjectClass")
+            if obj == nil then error("ART CheckJNI abort: GetObjectClass(nil)") end
+            return newLocal({ cls_of = obj.payload })
+        end,
+        GetMethodID = function(_, _cls, name)
+            assertNoEx("GetMethodID")
+            return { m = name, is_static = false }
+        end,
+        GetStaticMethodID = function(_, _cls, name)
+            assertNoEx("GetStaticMethodID")
+            return { m = "static_" .. name, is_static = true }
+        end,
+        FromReflectedMethod = function(_, m_obj)
+            assertNoEx("FromReflectedMethod")
+            if m_obj == nil then error("ART CheckJNI abort: FromReflectedMethod(nil)") end
+            local p = m_obj.payload
+            local is_st = (math.floor((p.mods or 0) / 8) % 2) == 1
+            return { m = "ref_" .. p.name, is_static = is_st }
+        end,
+        GetIntArrayRegion = forbidArrayRegion,
+        CallObjectMethod = forbidVariadic,
+        CallBooleanMethod = forbidVariadic,
+        CallIntMethod = forbidVariadic,
+        CallVoidMethod = forbidVariadic,
+        CallStaticObjectMethod = forbidVariadic,
+        CallStaticBooleanMethod = forbidVariadic,
+        CallStaticIntMethod = forbidVariadic,
+        CallStaticVoidMethod = forbidVariadic,
+        CallObjectMethodA = function(_, target, mid, jargs)
+            assertDispatchMatch(target, mid, false)
+            local p = target.payload
+            if mid.m == "getClassLoader" then return newLocal({ loader = true }) end
+            if mid.m == "loadClass" then return newLocal({ java_class = jargs[0].l.payload.jstr }) end
+            if mid.m == "getMethods" then return newLocal(dc_methods) end
+            if mid.m == "getDeclaredMethods" then return newLocal({}) end
+            if mid.m == "getName" then
+                return newLocal({ jstr = (type(p) == "string") and p or p.name })
+            end
+            if mid.m == "getParameterTypes" then return newLocal(p.params) end
+            if mid.m == "getReturnType" then return newLocal({ name = p.ret }) end
+            return nil
+        end,
+        CallIntMethodA = function(_, target, mid)
+            assertDispatchMatch(target, mid, false)
+            if mid.m == "getModifiers" then return target.payload.mods or 0 end
+            return 0
+        end,
+        CallStaticIntMethodA = function(_, target, mid, jargs)
+            assertDispatchMatch(target, mid, true)
+            if mid.m == "ref_getMaxLightValue" then
+                return (jargs[0].i == 6 or jargs[0].i == 7) and 32 or 0
+            elseif mid.m == "ref_getLightValue" then
+                return ch[jargs[0].i] or 0
+            end
+            return 0
+        end,
+        CallStaticBooleanMethodA = function(_, target, mid, jargs)
+            assertDispatchMatch(target, mid, true)
+            if mid.m == "ref_checkCTM" then return 1
+            elseif mid.m == "ref_isLightOn" then return gate_on and 1 or 0
+            elseif mid.m == "ref_openFrontLight" then gate_on = true; return 1
+            elseif mid.m == "ref_closeFrontLight" then gate_on = false; return 1
+            elseif mid.m == "ref_setLightValue" then ch[jargs[0].i] = jargs[1].i; return 1
+            end
+            return 0
+        end,
+    }
+    package.loaded["android"] = {
+        app = { activity = { vm = {}, clazz = { payload = { activity = true } } } },
+        prop = { manufacturer = "Onyx", model = "Tab Mini C" },
+        jni = { context = function(_, _vm, fn) return fn({ env = { [0] = fake_env } }) end },
+    }
+
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:setSetting("frontlight_driver", "auto")
+    OrbitFrontlight._hidden_api_probe = function()
+        return { policy = 1, dc_unlocked = true, can_write_settings = true }
+    end
+    local st = OrbitFrontlight.getState(ui, plugin)
+    eq(st.driver, "onyx_direct")
+    eq(st.brightness_pct, 75)
+    truthy(max_refs < 64, "LocalRef count stayed well below 256 limit (max=" .. max_refs .. ")")
+    eq(ref_count, 0, "Zero leaked local refs after reflection")
+    eq(#frame_stack, 0, "All PushLocalFrame calls balanced with PopLocalFrame")
+
+    OrbitFrontlight._hidden_api_probe = nil
+    OrbitFrontlight._jni_bridge = nil
+    OrbitFrontlight._is_onyx_fn = nil
+    OrbitFrontlight._clearCache()
+    Device.isAndroid = orig_is_android
+    Device.hasNaturalLight = orig_has_nat
+    package.loaded["android"] = orig_android_mod
+
+    -- 3. OrbitOverlay fault isolation: throwing OrbitFrontlight.getState never crashes center menu.
+    local orig_gs = OrbitFrontlight.getState
+    OrbitFrontlight.getState = function() error("simulated frontlight crash") end
+    local ui_ov = makeUI()
+    local pl_ov = newPlugin(ui_ov)
+    pl_ov:onReaderReady()
+    local ov = openOverlay(ui_ov, pl_ov)
+    truthy(ov ~= nil, "OrbitOverlay opened cleanly even when OrbitFrontlight.getState throws")
+    ov:paintTo(newBB(), 0, 0)
+    ov:close()
+    OrbitFrontlight.getState = orig_gs
+
+    -- 4. Verify Theme.text(str, { max_w = 0 }) returns safe empty widget without crashing TextWidget.
+    local empty_w = Theme.text("Should not crash", { max_w = 0 })
+    eq(empty_w:getSize().w, 0)
+    local pill_tight = Theme.pill{ label = "Very Long Label", w = 24, h = 24, pad_x = 12 }
+    truthy(pill_tight:getSize().w == 24)
 
     eq(gsettings_writes, 0)
 end)

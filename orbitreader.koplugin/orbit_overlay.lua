@@ -628,7 +628,7 @@ function OrbitOverlay:onOrbitHold(_args, ges)
         if hit and hit.action and hit.action.kind == "light" then
             local Fl = frontlightMod()
             if Fl and Fl.toggle then
-                Fl.toggle(self.ui, self.plugin)
+                pcall(Fl.toggle, self.ui, self.plugin)
                 self:refresh()
             end
         end
