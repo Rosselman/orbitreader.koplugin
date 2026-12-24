@@ -73,7 +73,46 @@ local HIDDEN_API_HINT = _('Run "adb shell settings put global hidden_api_policy 
 local states = setmetatable({}, { __mode = "k" })
 local open_cards = setmetatable({}, { __mode = "k" })
 local last_nonzero_pct = setmetatable({}, { __mode = "k" }) -- ui -> 1..100
+local optimistic_state = setmetatable({}, { __mode = "k" }) -- ui -> { expires_at, ... }
 local jni_cache = {} -- class_key -> { ctrl = table, err = string }
+
+local OPTIMISTIC_TTL = 0.25
+
+local function nowSec()
+    if UIManager and type(UIManager.getTime) == "function" then
+        local ok, t = pcall(UIManager.getTime, UIManager)
+        if ok and type(t) == "number" then return t end
+    end
+    return os.clock()
+end
+
+local function setOptimistic(ui, patch)
+    if not ui then return end
+    local cur = optimistic_state[ui]
+    local now = nowSec()
+    if not cur or (cur.expires_at or 0) <= now then
+        cur = {}
+        optimistic_state[ui] = cur
+    end
+    for k, v in pairs(patch) do
+        cur[k] = v
+    end
+    cur.expires_at = now + OPTIMISTIC_TTL
+end
+
+local function getOptimistic(ui)
+    local cur = ui and optimistic_state[ui]
+    if not cur then return nil end
+    if nowSec() >= (cur.expires_at or 0) then
+        optimistic_state[ui] = nil
+        return nil
+    end
+    return cur
+end
+
+local function clearOptimistic(ui)
+    if ui then optimistic_state[ui] = nil end
+end
 
 -- Ensure `jvalue` union is defined for LuaJIT FFI `Call*MethodA`.
 local has_ffi, ffi = pcall(require, "ffi")
@@ -772,7 +811,118 @@ local function writeSettingsSystemInt(jni, activity_clazz, key, value)
     return ok
 end
 
--- ------------------------------------------- direct DeviceController (scalar-only OnyxSdkLightsController.kt parity)
+--- Pure-Lua perceptual brightness lookup helpers (0..L-1 step index).
+function OrbitFrontlight.rawToStep(raw, tbl, tie_hint)
+    if type(tbl) ~= "table" or #tbl < 2 then return nil end
+    local r = tonumber(raw) or 0
+    local best_idx = 1
+    local best_dist = math.abs(r - (tonumber(tbl[1]) or 0))
+    for i = 2, #tbl do
+        local v = tonumber(tbl[i]) or 0
+        local d = math.abs(r - v)
+        if d < best_dist then
+            best_dist = d
+            best_idx = i
+        elseif d == best_dist then
+            if type(tie_hint) == "number" and tie_hint >= 0 and tie_hint <= (#tbl - 1) then
+                if math.abs((i - 1) - tie_hint) < math.abs((best_idx - 1) - tie_hint) then
+                    best_idx = i
+                end
+            else
+                -- Prefer highest matching index on tie (0 -> 0, max -> #tbl - 1).
+                best_idx = i
+            end
+        end
+    end
+    return best_idx - 1
+end
+
+function OrbitFrontlight.stepToRaw(step, tbl)
+    if type(tbl) ~= "table" or #tbl < 2 then return math.floor(tonumber(step) or 0) end
+    local s = Theme.clamp(round(tonumber(step) or 0), 0, #tbl - 1)
+    return tonumber(tbl[s + 1]) or 0
+end
+
+local function isMonotonicBrightnessTable(t)
+    if type(t) ~= "table" or #t < 2 or #t > 256 then return false end
+    local first = tonumber(t[1])
+    local last = tonumber(t[#t])
+    if not (first and last and last > first) then return false end
+    for i = 2, #t do
+        local prev = tonumber(t[i - 1])
+        local cur = tonumber(t[i])
+        if not (prev and cur and cur >= prev) then return false end
+    end
+    return true
+end
+
+--- Reads a Java array (`getCTMBrightnessValues`) using 100% pure-Java reflection
+--- (`java.lang.reflect.Array.getLength/get` + `Number.intValue`).
+--- NEVER calls native C `GetIntArrayRegion` (banned by ART CheckJNI on Onyx).
+local function readArrayViaReflection(jni, activity_clazz, jarr)
+    local env = jni and jni.env and jni.env[0]
+    if not env or isNullRef(jarr) then return nil end
+    local result = nil
+    withLocalFrame(jni, 64, function()
+        -- Confirm jarr is a Java array via Class.isArray().
+        local arr_cls = safeGetObjectClass(jni, jarr)
+        local cls_of_cls = safeGetObjectClass(jni, arr_cls)
+        local mid_is_arr = safeGetMethodID(jni, cls_of_cls, "isArray", "()Z", false)
+        deleteLocalRef(jni, cls_of_cls)
+        if not mid_is_arr then
+            deleteLocalRef(jni, arr_cls)
+            return
+        end
+        local is_arr, e_ia = jniCallA(jni, arr_cls, mid_is_arr, "bool", false, nil)
+        deleteLocalRef(jni, arr_cls)
+        if e_ia or is_arr ~= true then return end
+
+        local refl_arr_cls = loadClassWithActivityLoader(jni, activity_clazz, "java.lang.reflect.Array")
+        local num_cls = loadClassWithActivityLoader(jni, activity_clazz, "java.lang.Number")
+        if isNullRef(refl_arr_cls) or isNullRef(num_cls) then
+            deleteGlobalRef(jni, refl_arr_cls)
+            deleteGlobalRef(jni, num_cls)
+            return
+        end
+        local mid_len = safeGetMethodID(jni, refl_arr_cls, "getLength", "(Ljava/lang/Object;)I", true)
+        local mid_get = safeGetMethodID(jni, refl_arr_cls, "get", "(Ljava/lang/Object;I)Ljava/lang/Object;", true)
+        local mid_iv = safeGetMethodID(jni, num_cls, "intValue", "()I", false)
+        if mid_len and mid_get and mid_iv then
+            local len, e_l = jniCallA(jni, refl_arr_cls, mid_len, "int", true, {
+                { kind = "obj", value = jarr },
+            })
+            if not e_l and type(len) == "number" and len >= 2 and len <= 256 then
+                local vals = {}
+                local ok_all = true
+                for i = 0, len - 1 do
+                    local elem, e_g = jniCallA(jni, refl_arr_cls, mid_get, "obj", true, {
+                        { kind = "obj", value = jarr },
+                        { kind = "int", value = i },
+                    })
+                    if e_g or isNullRef(elem) then
+                        ok_all = false
+                        break
+                    end
+                    local v, e_iv = jniCallA(jni, elem, mid_iv, "int", false, nil)
+                    deleteLocalRef(jni, elem)
+                    if e_iv or type(v) ~= "number" then
+                        ok_all = false
+                        break
+                    end
+                    vals[i + 1] = math.floor(v)
+                end
+                if ok_all and isMonotonicBrightnessTable(vals) then
+                    result = vals
+                end
+            end
+        end
+        deleteGlobalRef(jni, refl_arr_cls)
+        deleteGlobalRef(jni, num_cls)
+    end)
+    return result
+end
+
+-- ------------------------------------------- direct DeviceController (scalar + pure-Java reflection table)
 local function createOnyxDirectController()
     local ok_a, is_android = pcall(function() return Device.isAndroid and Device:isAndroid() == true end)
     if not (ok_a and is_android) then return nil, "not android" end
@@ -893,6 +1043,42 @@ local function createOnyxDirectController()
             if not b_max then b_max = 255 end
             if has_w and not w_max then w_max = b_max end
 
+            -- Optional pure-Java reflection read of getCTMBrightnessValues(Context) for
+            -- non-linear Boox perceptual curves (e.g. step 30 -> 20, step 31 -> 30, step 32 -> 32).
+            local ctm_table = nil
+            local cfg_mid, cfg_rk = resolveStatic("getFrontLightConfigValue", 1, "(Landroid/content/Context;)I", "int")
+            if onyx_mode == "CTM" then
+                local tbl_mid = resolveStatic("getCTMBrightnessValues", 1, "(Landroid/content/Context;)[I", "obj")
+                if not tbl_mid then
+                    tbl_mid = findMethodEntry(methods, "getCTMBrightnessValues", 1, true)
+                    tbl_mid = tbl_mid and tbl_mid.method_id or nil
+                end
+                if tbl_mid then
+                    local jarr, e_t = jniCallA(jni, dc_cls, tbl_mid, "obj", true, {
+                        { kind = "obj", value = activity_clazz },
+                    })
+                    if not e_t and not isNullRef(jarr) then
+                        ctm_table = readArrayViaReflection(jni, activity_clazz, jarr)
+                        deleteLocalRef(jni, jarr)
+                    end
+                end
+            end
+
+            local function readConfigHint()
+                if not cfg_mid then return nil end
+                local hint = nil
+                android.jni:context(vm, function(j)
+                    local v, e = jniCallA(j, dc_cls, cfg_mid, cfg_rk or "int", true, {
+                        { kind = "obj", value = activity_clazz },
+                    })
+                    if not e and type(v) == "number" and v >= 0 then hint = v end
+                end)
+                return hint
+            end
+
+            local b_steps = ctm_table and (#ctm_table - 1) or b_max
+            local w_steps = has_w and w_max or 0
+
             local function readChannel(t)
                 local v = 0
                 android.jni:context(vm, function(j)
@@ -947,11 +1133,43 @@ local function createOnyxDirectController()
                 b_type = b_type,
                 w_type = w_type,
                 switch_ch = switch_ch,
+                ctm_table = ctm_table,
+                b_steps = b_steps,
+                w_steps = w_steps,
+                readConfigHint = readConfigHint,
                 min_brightness = 0,
                 max_brightness = b_max,
                 min_warmth = 0,
                 max_warmth = has_w and w_max or 0,
                 hasWarmth = function() return has_w end,
+                getBrightnessStep = function()
+                    local raw = readChannel(b_type)
+                    if ctm_table then
+                        local tie = readConfigHint()
+                        return OrbitFrontlight.rawToStep(raw, ctm_table, tie) or 0
+                    end
+                    return Theme.clamp(round(raw), 0, b_steps)
+                end,
+                setBrightnessStep = function(_self, step)
+                    local s = Theme.clamp(round(tonumber(step) or 0), 0, b_steps)
+                    if s <= 0 then
+                        closeChannel(switch_ch)
+                        writeChannel(b_type, 0)
+                    else
+                        ensureOpen(switch_ch)
+                        local raw = ctm_table and OrbitFrontlight.stepToRaw(s, ctm_table) or s
+                        writeChannel(b_type, raw)
+                    end
+                end,
+                getWarmthStep = function()
+                    if not (has_w and w_type) then return 0 end
+                    return Theme.clamp(round(readChannel(w_type)), 0, w_steps)
+                end,
+                setWarmthStep = function(_self, step)
+                    if not (has_w and w_type) then return end
+                    local s = Theme.clamp(round(tonumber(step) or 0), 0, w_steps)
+                    writeChannel(w_type, s)
+                end,
                 isOn = function()
                     local gate = isChannelOn(switch_ch)
                     if gate == false then return false end
@@ -1205,6 +1423,7 @@ end
 
 function OrbitFrontlight._clearCache()
     jni_cache = {}
+    optimistic_state = setmetatable({}, { __mode = "k" })
 end
 
 local function probeHiddenApiAndDeviceController()
@@ -1326,9 +1545,7 @@ local function resolveDriver(plugin)
         local api_info = probeHiddenApiAndDeviceController()
         local policy_unlocked = (api_info.policy == 1 or api_info.policy == 2)
         for _i, key in ipairs(ONYX_AUTO_ORDER) do
-            if key == "onyx_adb" and not api_info.can_write_settings then
-                -- Skip ADB lights controller when WRITE_SETTINGS is unavailable.
-            elseif key ~= "onyx_adb" and not policy_unlocked then
+            if not policy_unlocked then
                 warmth_blocked = true
                 hint = HIDDEN_API_HINT
             else
@@ -1400,12 +1617,38 @@ local function getStateInner(ui, plugin)
     end
     local is_on, b_pct = false, 0
     local has_w, w_pct = false, 0
+    local b_step, b_steps, w_step, w_steps = nil, nil, nil, nil
+    local opt = getOptimistic(ui)
+
     if drv.b_kind == "powerd" then
         is_on = powerdIsOn(drv.powerd)
         b_pct = powerdBrightnessPct(drv.powerd)
     elseif drv.b_kind == "onyx" and drv.onyx then
-        if drv.onyx.is_ctm_mixed and type(drv.onyx.getMixedState) == "function" then
-            local ok_m, mb, mw = pcall(drv.onyx.getMixedState, drv.onyx)
+        local c = drv.onyx
+        local span_b = math.max(1, (c.max_brightness or 255) - (c.min_brightness or 0))
+        if type(c.b_steps) == "number" and c.b_steps >= 1 and c.b_steps <= 64 then
+            b_steps = c.b_steps
+        elseif span_b >= 1 and span_b <= 64 then
+            b_steps = span_b
+        end
+        if opt and opt.b_pct ~= nil then
+            b_pct = opt.b_pct
+            b_step = opt.b_step
+            is_on = (opt.is_on ~= nil) and opt.is_on or (b_pct > 0)
+        elseif type(c.getBrightnessStep) == "function" and b_steps then
+            local ok_s, s = pcall(c.getBrightnessStep, c)
+            if ok_s and type(s) == "number" then
+                b_step = Theme.clamp(round(s), 0, b_steps)
+                b_pct = clampPct(b_step / b_steps * 100)
+                if type(c.isOn) == "function" then
+                    local ok_on, gate_on = pcall(c.isOn, c)
+                    is_on = ok_on and gate_on == true
+                else
+                    is_on = b_step > 0
+                end
+            end
+        elseif c.is_ctm_mixed and type(c.getMixedState) == "function" then
+            local ok_m, mb, mw = pcall(c.getMixedState, c)
             if ok_m and type(mb) == "number" then
                 b_pct = clampPct(mb)
                 w_pct = clampPct(mw or 0)
@@ -1413,11 +1656,12 @@ local function getStateInner(ui, plugin)
                 has_w = true
             end
         else
-            local ok_b, hw = pcall(drv.onyx.getBrightness, drv.onyx)
+            local ok_b, hw = pcall(c.getBrightness, c)
             if ok_b and type(hw) == "number" then
-                b_pct = ctrlToPct(hw, drv.onyx.min_brightness, drv.onyx.max_brightness)
-                if type(drv.onyx.isOn) == "function" then
-                    local ok_on, gate_on = pcall(drv.onyx.isOn, drv.onyx)
+                b_pct = ctrlToPct(hw, c.min_brightness, c.max_brightness)
+                if b_steps then b_step = Theme.clamp(round(hw - (c.min_brightness or 0)), 0, b_steps) end
+                if type(c.isOn) == "function" then
+                    local ok_on, gate_on = pcall(c.isOn, c)
                     is_on = ok_on and gate_on == true
                 else
                     is_on = b_pct > 0
@@ -1431,10 +1675,31 @@ local function getStateInner(ui, plugin)
         has_w = true
         w_pct = powerdWarmthPct(drv.powerd)
     elseif drv.w_kind == "onyx" and drv.onyx and not drv.onyx.is_ctm_mixed then
-        local ok_w, hw = pcall(drv.onyx.getWarmth, drv.onyx)
-        if ok_w and type(hw) == "number" then
+        local c = drv.onyx
+        local span_w = math.max(1, (c.max_warmth or 255) - (c.min_warmth or 0))
+        if type(c.w_steps) == "number" and c.w_steps >= 1 and c.w_steps <= 64 then
+            w_steps = c.w_steps
+        elseif span_w >= 1 and span_w <= 64 then
+            w_steps = span_w
+        end
+        if opt and opt.w_pct ~= nil then
             has_w = true
-            w_pct = ctrlToPct(hw, drv.onyx.min_warmth, drv.onyx.max_warmth)
+            w_pct = opt.w_pct
+            w_step = opt.w_step
+        elseif type(c.getWarmthStep) == "function" and w_steps then
+            local ok_ws, ws = pcall(c.getWarmthStep, c)
+            if ok_ws and type(ws) == "number" then
+                has_w = true
+                w_step = Theme.clamp(round(ws), 0, w_steps)
+                w_pct = clampPct(w_step / w_steps * 100)
+            end
+        else
+            local ok_w, hw = pcall(c.getWarmth, c)
+            if ok_w and type(hw) == "number" then
+                has_w = true
+                w_pct = ctrlToPct(hw, c.min_warmth, c.max_warmth)
+                if w_steps then w_step = Theme.clamp(round(hw - (c.min_warmth or 0)), 0, w_steps) end
+            end
         end
     end
     return {
@@ -1442,8 +1707,12 @@ local function getStateInner(ui, plugin)
         driver = drv.mode,
         is_on = is_on,
         brightness_pct = b_pct,
+        b_step = b_step,
+        b_steps = b_steps,
         has_warmth = has_w,
         warmth_pct = w_pct,
+        w_step = w_step,
+        w_steps = w_steps,
         warmth_blocked = drv.warmth_blocked == true,
         hint = drv.hint,
     }
@@ -1465,6 +1734,68 @@ function OrbitFrontlight.getState(ui, plugin)
     }
 end
 
+function OrbitFrontlight.setBrightnessStep(ui, plugin, step)
+    local ok, res = pcall(function()
+        local drv = resolveDriver(plugin)
+        if drv.b_kind ~= "onyx" or not drv.onyx then
+            return OrbitFrontlight.setBrightnessPct(ui, plugin, step)
+        end
+        local c = drv.onyx
+        local steps = c.b_steps or math.max(1, (c.max_brightness or 255) - (c.min_brightness or 0))
+        local s = Theme.clamp(round(tonumber(step) or 0), 0, steps)
+        local pct = clampPct(s / steps * 100)
+        if s > 0 then cacheLastNonzero(ui, plugin, pct) end
+        if type(c.setBrightnessStep) == "function" then
+            c:setBrightnessStep(s)
+        else
+            local raw = c.ctm_table and OrbitFrontlight.stepToRaw(s, c.ctm_table) or ((c.min_brightness or 0) + s)
+            c:setBrightness(raw)
+        end
+        setOptimistic(ui, { b_step = s, b_pct = pct, is_on = s > 0 })
+        broadcastFlChanged()
+        return true
+    end)
+    if not ok then logger.warn("orbitreader: setBrightnessStep failed:", res); return false end
+    return res == true
+end
+
+function OrbitFrontlight.setWarmthStep(ui, plugin, step)
+    local ok, res = pcall(function()
+        local drv = resolveDriver(plugin)
+        if drv.w_kind ~= "onyx" or not drv.onyx then
+            return OrbitFrontlight.setWarmthPct(ui, plugin, step)
+        end
+        local c = drv.onyx
+        local steps = c.w_steps or math.max(1, (c.max_warmth or 255) - (c.min_warmth or 0))
+        local s = Theme.clamp(round(tonumber(step) or 0), 0, steps)
+        local pct = clampPct(s / steps * 100)
+        if type(c.setWarmthStep) == "function" then
+            c:setWarmthStep(s)
+        else
+            c:setWarmth((c.min_warmth or 0) + s)
+        end
+        setOptimistic(ui, { w_step = s, w_pct = pct })
+        broadcastFlChanged()
+        return true
+    end)
+    if not ok then logger.warn("orbitreader: setWarmthStep failed:", res); return false end
+    return res == true
+end
+
+function OrbitFrontlight.stepFromTrackPos(track_wgt, x)
+    local d = track_wgt and track_wgt.dimen
+    local steps = track_wgt and tonumber(track_wgt.steps)
+    if not (d and d.w and d.w > 0 and type(x) == "number" and steps and steps >= 1) then return nil end
+    local r = tonumber(track_wgt.knob_outer_r) or 0
+    local frac
+    if r > 0 and d.w > 2 * r then
+        frac = Theme.clamp((x - (d.x + r)) / (d.w - 2 * r), 0, 1)
+    else
+        frac = Theme.clamp((x - d.x) / d.w, 0, 1)
+    end
+    return Theme.clamp(round(frac * steps), 0, steps)
+end
+
 local function setBrightnessPctInner(ui, plugin, pct)
     local drv = resolveDriver(plugin)
     pct = clampPct(pct)
@@ -1473,15 +1804,20 @@ local function setBrightnessPctInner(ui, plugin, pct)
         if not ok then logger.warn("orbitreader: powerd setBrightness failed:", err) end
         return ok
     elseif drv.b_kind == "onyx" and drv.onyx then
+        local c = drv.onyx
+        if type(c.b_steps) == "number" and c.b_steps >= 1 and c.b_steps <= 64 and not c.is_ctm_mixed then
+            return OrbitFrontlight.setBrightnessStep(ui, plugin, round(pct / 100 * c.b_steps))
+        end
         local ok, err = pcall(function()
             if pct > 0 then cacheLastNonzero(ui, plugin, pct) end
-            if drv.onyx.is_ctm_mixed and type(drv.onyx.setMixedState) == "function" then
-                local _b, cur_w = drv.onyx:getMixedState()
-                drv.onyx:setMixedState(pct, cur_w)
+            if c.is_ctm_mixed and type(c.setMixedState) == "function" then
+                local _b, cur_w = c:getMixedState()
+                c:setMixedState(pct, cur_w)
             else
-                local hw = pctToCtrl(pct, drv.onyx.min_brightness, drv.onyx.max_brightness)
-                drv.onyx:setBrightness(hw)
+                local hw = pctToCtrl(pct, c.min_brightness, c.max_brightness)
+                c:setBrightness(hw)
             end
+            setOptimistic(ui, { b_pct = pct, is_on = pct > 0 })
             broadcastFlChanged()
         end)
         if not ok then logger.warn("orbitreader: onyx setBrightness failed:", err) end
@@ -1505,15 +1841,20 @@ local function setWarmthPctInner(ui, plugin, pct)
         if not ok then logger.warn("orbitreader: powerd setWarmth failed:", err) end
         return ok
     elseif drv.w_kind == "onyx" and drv.onyx then
+        local c = drv.onyx
+        if type(c.w_steps) == "number" and c.w_steps >= 1 and c.w_steps <= 64 and not c.is_ctm_mixed then
+            return OrbitFrontlight.setWarmthStep(ui, plugin, round(pct / 100 * c.w_steps))
+        end
         local ok, err = pcall(function()
-            if drv.onyx.is_ctm_mixed and type(drv.onyx.setMixedState) == "function" then
-                local cur_b = drv.onyx:getMixedState()
+            if c.is_ctm_mixed and type(c.setMixedState) == "function" then
+                local cur_b = c:getMixedState()
                 if cur_b <= 0 then cur_b = readLastNonzero(ui, plugin) end
-                drv.onyx:setMixedState(cur_b, pct)
+                c:setMixedState(cur_b, pct)
             else
-                local hw = pctToCtrl(pct, drv.onyx.min_warmth, drv.onyx.max_warmth)
-                drv.onyx:setWarmth(hw)
+                local hw = pctToCtrl(pct, c.min_warmth, c.max_warmth)
+                c:setWarmth(hw)
             end
+            setOptimistic(ui, { w_pct = pct })
             broadcastFlChanged()
         end)
         if not ok then logger.warn("orbitreader: onyx setWarmth failed:", err) end
@@ -1557,13 +1898,21 @@ local function turnOnInner(ui, plugin)
         if not ok then logger.warn("orbitreader: powerd turnOn failed:", err) end
         return ok
     elseif drv.b_kind == "onyx" and drv.onyx then
+        local c = drv.onyx
         local ok, err = pcall(function()
             local target = readLastNonzero(ui, plugin)
-            if type(drv.onyx.openGate) == "function" then
-                pcall(drv.onyx.openGate, drv.onyx)
+            if type(c.openGate) == "function" then
+                pcall(c.openGate, c)
             end
-            local hw = pctToCtrl(target, drv.onyx.min_brightness, drv.onyx.max_brightness)
-            drv.onyx:setBrightness(hw)
+            if type(c.b_steps) == "number" and c.b_steps >= 1 and c.b_steps <= 64 and type(c.setBrightnessStep) == "function" then
+                local s = math.max(1, round(target / 100 * c.b_steps))
+                c:setBrightnessStep(s)
+                setOptimistic(ui, { b_step = s, b_pct = clampPct(s / c.b_steps * 100), is_on = true })
+            else
+                local hw = pctToCtrl(target, c.min_brightness, c.max_brightness)
+                c:setBrightness(hw)
+                setOptimistic(ui, { b_pct = target, is_on = true })
+            end
             broadcastFlChanged()
         end)
         if not ok then logger.warn("orbitreader: onyx turnOn failed:", err) end
@@ -1594,6 +1943,12 @@ end
 function OrbitFrontlight.stepBrightness(ui, plugin, delta)
     local st = OrbitFrontlight.getState(ui, plugin)
     if not st.available then return false end
+    if st.b_steps and st.b_steps >= 1 then
+        local cur = st.is_on and (st.b_step or round(st.brightness_pct / 100 * st.b_steps)) or 0
+        local ds = (delta > 0) and 1 or -1
+        if math.abs(delta) > 1 and math.abs(delta) ~= 5 then ds = delta end
+        return OrbitFrontlight.setBrightnessStep(ui, plugin, cur + ds)
+    end
     if delta > 0 and not st.is_on then
         return OrbitFrontlight.setBrightnessPct(ui, plugin, math.max(5, delta))
     end
@@ -1603,6 +1958,12 @@ end
 function OrbitFrontlight.stepWarmth(ui, plugin, delta)
     local st = OrbitFrontlight.getState(ui, plugin)
     if not (st.available and st.has_warmth) then return false end
+    if st.w_steps and st.w_steps >= 1 then
+        local cur = st.w_step or round(st.warmth_pct / 100 * st.w_steps)
+        local ds = (delta > 0) and 1 or -1
+        if math.abs(delta) > 1 and math.abs(delta) ~= 5 then ds = delta end
+        return OrbitFrontlight.setWarmthStep(ui, plugin, cur + ds)
+    end
     return OrbitFrontlight.setWarmthPct(ui, plugin, st.warmth_pct + delta)
 end
 
@@ -1640,6 +2001,16 @@ local function showDiagnosticsInner(ui, plugin)
         if type(c.isOn) == "function" then
             local ok_o, on_v = pcall(c.isOn, c)
             table.insert(lines, string.format("isOn: %s", tostring(ok_o and on_v or "err")))
+        end
+        if type(c.ctm_table) == "table" and #c.ctm_table >= 2 then
+            local t = c.ctm_table
+            local tail = {}
+            for i = math.max(1, #t - 3), #t do table.insert(tail, tostring(t[i])) end
+            table.insert(lines, string.format("ctm_table: len=%d [%s, ..., %s]", #t, tostring(t[1]), table.concat(tail, ", ")))
+        end
+        if type(c.readConfigHint) == "function" then
+            local ok_cfg, cfg_v = pcall(c.readConfigHint, c)
+            table.insert(lines, string.format("getFrontLightConfigValue = %s", tostring(ok_cfg and cfg_v or "nil")))
         end
     end
     local ok_a, is_android = pcall(function() return Device.isAndroid and Device:isAndroid() == true end)
@@ -1778,38 +2149,44 @@ function OrbitFrontlight.buildInlineCard(ui, plugin, width, p, hits, tracks, opt
     if st.available then
         local b_pct = opts.preview_brightness or st.brightness_pct
         local b_on = (opts.preview_brightness ~= nil and opts.preview_brightness > 0) or st.is_on
+        local b_delta = st.b_steps and 1 or 5
         table.insert(rows, VerticalSpan:new{ width = px(10) })
         table.insert(rows, Theme.sliderRow{
             w = inner,
             label = _("Brightness"),
             value_text = b_on and (tostring(b_pct) .. "%") or _("Off"),
             frac = b_on and (b_pct / 100) or 0,
+            steps = st.b_steps,
+            step = b_on and st.b_step or 0,
             palette = p,
             hits = hits,
             tracks = tracks,
             kind = "brightness",
             minus_enabled = b_on and b_pct > 0,
             plus_enabled = b_pct < 100,
-            on_minus = { kind = "fl_step", target = "brightness", delta = -5, edge = 0 },
-            on_plus = { kind = "fl_step", target = "brightness", delta = 5, edge = 100 },
+            on_minus = { kind = "fl_step", target = "brightness", delta = -b_delta, edge = 0 },
+            on_plus = { kind = "fl_step", target = "brightness", delta = b_delta, edge = 100 },
             on_track = { kind = "fl_track", target = "brightness" },
         })
         if st.has_warmth then
             local w_pct = opts.preview_warmth or st.warmth_pct
+            local w_delta = st.w_steps and 1 or 5
             table.insert(rows, VerticalSpan:new{ width = px(10) })
             table.insert(rows, Theme.sliderRow{
                 w = inner,
                 label = _("Warmth"),
                 value_text = tostring(w_pct) .. "%",
                 frac = w_pct / 100,
+                steps = st.w_steps,
+                step = st.w_step,
                 palette = p,
                 hits = hits,
                 tracks = tracks,
                 kind = "warmth",
                 minus_enabled = w_pct > 0,
                 plus_enabled = w_pct < 100,
-                on_minus = { kind = "fl_step", target = "warmth", delta = -5, edge = 0 },
-                on_plus = { kind = "fl_step", target = "warmth", delta = 5, edge = 100 },
+                on_minus = { kind = "fl_step", target = "warmth", delta = -w_delta, edge = 0 },
+                on_plus = { kind = "fl_step", target = "warmth", delta = w_delta, edge = 100 },
                 on_track = { kind = "fl_track", target = "warmth" },
             })
         elseif st.warmth_blocked then
@@ -1917,6 +2294,8 @@ function LightCard:init()
     self.ges_events = {
         Tap = { GestureRange:new{ ges = "tap", range = self.dimen } },
         Hold = { GestureRange:new{ ges = "hold", range = self.dimen } },
+        HoldPan = { GestureRange:new{ ges = "hold_pan", range = self.dimen } },
+        HoldRelease = { GestureRange:new{ ges = "hold_release", range = self.dimen } },
         Pan = { GestureRange:new{ ges = "pan", range = self.dimen } },
         PanRelease = { GestureRange:new{ ges = "pan_release", range = self.dimen } },
         Swipe = { GestureRange:new{ ges = "swipe", range = self.dimen } },
@@ -1990,7 +2369,17 @@ function LightCard:paintTo(bb, x, y)
 end
 
 function LightCard:_applyTrack(target, pos_x)
-    local pct = OrbitFrontlight.pctFromTrackPos(self.tracks[target], pos_x)
+    local wgt = self.tracks[target]
+    if wgt and wgt.steps and wgt.steps >= 1 then
+        local step = OrbitFrontlight.stepFromTrackPos(wgt, pos_x)
+        if step == nil then return false end
+        if target == "brightness" then
+            return OrbitFrontlight.setBrightnessStep(self.ui, self.plugin, step)
+        elseif target == "warmth" then
+            return OrbitFrontlight.setWarmthStep(self.ui, self.plugin, step)
+        end
+    end
+    local pct = OrbitFrontlight.pctFromTrackPos(wgt, pos_x)
     if pct == nil then return false end
     if target == "brightness" then
         return OrbitFrontlight.setBrightnessPct(self.ui, self.plugin, pct)
@@ -2050,6 +2439,13 @@ end
 function LightCard:onHold(_args, ges)
     local pos = ges and ges.pos
     if not (pos and inside(self.card_rect, pos)) then return true end
+    for target, wgt in pairs(self.tracks) do
+        if inside(wgt.dimen, pos) then
+            self._scrub_target = target
+            self._last_x = pos.x
+            return true
+        end
+    end
     local hit = Theme.findHit(self.hits, pos)
     if not (hit and hit.action) then return true end
     local a = hit.action
@@ -2060,6 +2456,27 @@ function LightCard:onHold(_args, ges)
             OrbitFrontlight.setWarmthPct(self.ui, self.plugin, a.edge)
         end
         self:refresh()
+    end
+    return true
+end
+
+function LightCard:onHoldPan(_args, ges)
+    if self._scrub_target and ges and ges.pos then
+        self._last_x = ges.pos.x
+    end
+    return true
+end
+
+function LightCard:onHoldRelease(_args, ges)
+    if self._scrub_target then
+        local target = self._scrub_target
+        local end_x = (ges and ges.pos and ges.pos.x) or self._last_x
+        self._scrub_target = nil
+        self._last_x = nil
+        if end_x then
+            self:_applyTrack(target, end_x)
+            self:refresh()
+        end
     end
     return true
 end
@@ -2076,16 +2493,9 @@ function LightCard:onPan(_args, ges)
             end
         end
     end
-    if not self._scrub_target then return true end
-    local pct = OrbitFrontlight.pctFromTrackPos(self.tracks[self._scrub_target], pos.x)
-    if pct ~= nil then
-        if self._scrub_target == "brightness" and pct ~= self._preview_brightness then
-            self._preview_brightness = pct
-            self:refresh("fast")
-        elseif self._scrub_target == "warmth" and pct ~= self._preview_warmth then
-            self._preview_warmth = pct
-            self:refresh("fast")
-        end
+    if self._scrub_target then
+        -- Consume Pan silently without flooding E Ink repaints; commit on PanRelease/Swipe.
+        self._last_x = pos.x
     end
     return true
 end
@@ -2093,27 +2503,56 @@ end
 function LightCard:onPanRelease(_args, ges)
     if self._scrub_target then
         local target = self._scrub_target
+        local end_x = (ges and ges.pos and ges.pos.x) or self._last_x
         self._scrub_target = nil
-        local pos_x = ges and ges.pos and ges.pos.x
-        local pct = (target == "brightness" and self._preview_brightness) or (target == "warmth" and self._preview_warmth)
+        self._last_x = nil
         self._preview_brightness = nil
         self._preview_warmth = nil
-        if pct ~= nil then
-            if target == "brightness" then
-                OrbitFrontlight.setBrightnessPct(self.ui, self.plugin, pct)
-            else
-                OrbitFrontlight.setWarmthPct(self.ui, self.plugin, pct)
-            end
-        elseif pos_x then
-            self:_applyTrack(target, pos_x)
+        if end_x then
+            self:_applyTrack(target, end_x)
+            self:refresh()
         end
-        self:refresh()
     end
     return true
 end
 
 function LightCard:onSwipe(_args, ges)
-    if ges and ges.direction == "north" and inside(self.card_rect, ges.pos) then
+    if not ges then return true end
+    local pos = ges.pos
+    -- Check if swipe started on (or continued a pan over) a slider track.
+    -- KOReader sets Swipe `ges.pos` to the START of the swipe, not the release X!
+    local target = self._scrub_target
+    if not target and pos then
+        for t, wgt in pairs(self.tracks) do
+            if inside(wgt.dimen, pos) then
+                target = t
+                break
+            end
+        end
+    end
+    if target then
+        local end_x = self._last_x
+        if not end_x and pos then
+            local dist = tonumber(ges.distance) or 0
+            if ges.direction == "east" then
+                end_x = pos.x + dist
+            elseif ges.direction == "west" then
+                end_x = pos.x - dist
+            else
+                end_x = pos.x
+            end
+        end
+        self._scrub_target = nil
+        self._last_x = nil
+        self._preview_brightness = nil
+        self._preview_warmth = nil
+        if end_x then
+            self:_applyTrack(target, end_x)
+            self:refresh()
+        end
+        return true
+    end
+    if ges.direction == "north" and inside(self.card_rect, pos) then
         self:close()
     end
     return true
@@ -2141,6 +2580,7 @@ end
 -- ------------------------------------------------------- public lifecycle
 function OrbitFrontlight.open(ui, plugin, opts)
     opts = opts or {}
+    clearOptimistic(ui)
     local display_only = opts.display_only == true
     if not display_only and not OrbitFrontlight.isAvailable(ui, plugin) then return nil end
     if plugin and plugin.closeAllSurfaces then

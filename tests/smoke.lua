@@ -1757,10 +1757,10 @@ end
 print("orbitreader smoke suite")
 
 -- ---------------------------------------------------------------- meta & guard
-test("Meta: _meta.lua exposes name and v1.3.6 version", function()
+test("Meta: _meta.lua exposes name and v1.3.7 version", function()
     local meta = dofile("orbitreader.koplugin/_meta.lua")
     eq(meta.name, "orbitreader")
-    eq(meta.version, "1.3.6")
+    eq(meta.version, "1.3.7")
     truthy(type(meta.fullname) == "string" and meta.fullname ~= "")
     truthy(type(meta.description) == "string" and meta.description ~= "")
 end)
@@ -6143,7 +6143,6 @@ test("v1.3.6: ART CheckJNI local-ref/static safety (220 methods), zero GetIntArr
     for line in fl_src:gmatch("[^\r\n]+") do
         local stripped = line:gsub("%-%-.*$", "")
         truthy(not stripped:find("GetIntArrayRegion", 1, true), "no GetIntArrayRegion in code: " .. line)
-        truthy(not stripped:find("getCTMBrightnessValues", 1, true), "no getCTMBrightnessValues probe: " .. line)
         truthy(not stripped:find("getFLBrightnessValues", 1, true), "no getFLBrightnessValues probe: " .. line)
         truthy(not stripped:find("getColdLightValues", 1, true), "no getColdLightValues probe: " .. line)
         truthy(not stripped:find("getWarmLightValues", 1, true), "no getWarmLightValues probe: " .. line)
@@ -6385,6 +6384,200 @@ test("v1.3.6: ART CheckJNI local-ref/static safety (220 methods), zero GetIntArr
     local pill_tight = Theme.pill{ label = "Very Long Label", w = 24, h = 24, pad_x = 12 }
     truthy(pill_tight:getSize().w == 24)
 
+    eq(gsettings_writes, 0)
+end)
+
+test("v1.3.7: pure-Java CTM brightness curve (30->94%, 31->97%, 32->100%), ±1 stepping & slider Pan/Swipe gestures", function()
+    reset()
+    -- 1. Build realistic 33-entry non-linear Boox curve: T[30]=19, T[31]=20 (step 30), T[32]=30 (step 31), T[33]=32 (step 32).
+    local ctm_curve = {}
+    for i = 0, 29 do ctm_curve[i + 1] = math.floor(i * 19 / 29) end
+    ctm_curve[31] = 20 -- step 30 -> raw 20 (old linear showed 63%, new shows 94%!)
+    ctm_curve[32] = 30 -- step 31 -> raw 30 (old linear showed 93%, new shows 97%!)
+    ctm_curve[33] = 32 -- step 32 -> raw 32 (100%)
+    eq(OrbitFrontlight.rawToStep(20, ctm_curve), 30)
+    eq(OrbitFrontlight.rawToStep(30, ctm_curve), 31)
+    eq(OrbitFrontlight.rawToStep(32, ctm_curve), 32)
+    eq(OrbitFrontlight.stepToRaw(30, ctm_curve), 20)
+    eq(OrbitFrontlight.stepToRaw(31, ctm_curve), 30)
+    eq(OrbitFrontlight.stepToRaw(32, ctm_curve), 32)
+
+    -- 2. Test pure-Java reflection reader (java.lang.reflect.Array) under strict CheckJNI (ZERO GetIntArrayRegion!).
+    OrbitFrontlight._clearCache()
+    OrbitFrontlight._jni_bridge = nil
+    OrbitFrontlight._is_onyx_fn = function() return true end
+    local orig_is_android = Device.isAndroid
+    local orig_has_nat = Device.hasNaturalLight
+    local orig_android_mod = package.loaded["android"]
+    Device.isAndroid = function() return true end
+    Device.hasNaturalLight = function() return false end
+
+    local ch = { [6] = 0, [7] = 20 } -- raw 20 = step 30!
+    local gate_on = true
+    local cfg_hint = 30
+    local dc_methods = {
+        { name = "checkCTM", params = {}, ret = "boolean", mods = 8 },
+        { name = "getLightValue", params = { "int" }, ret = "int", mods = 8 },
+        { name = "setLightValue", params = { "int", "int" }, ret = "boolean", mods = 8 },
+        { name = "getMaxLightValue", params = { "int" }, ret = "int", mods = 8 },
+        { name = "openFrontLight", params = { "int" }, ret = "boolean", mods = 8 },
+        { name = "closeFrontLight", params = { "int" }, ret = "boolean", mods = 8 },
+        { name = "isLightOn", params = { "Context", "int" }, ret = "boolean", mods = 8 },
+        { name = "getCTMBrightnessValues", params = { "Context" }, ret = "java.lang.Integer[]", mods = 8 },
+        { name = "getFrontLightConfigValue", params = { "Context" }, ret = "int", mods = 8 },
+    }
+    local fake_env = {
+        ExceptionCheck = function() return 0 end,
+        ExceptionClear = function() end,
+        PushLocalFrame = function() return 0 end,
+        PopLocalFrame = function() return nil end,
+        DeleteLocalRef = function() end,
+        NewGlobalRef = function(_, r) return { _global = true, payload = r.payload } end,
+        DeleteGlobalRef = function() end,
+        NewStringUTF = function(_, s) return { payload = { jstr = s } } end,
+        GetStringUTFChars = function(_, j) return j.payload.jstr end,
+        ReleaseStringUTFChars = function() end,
+        GetArrayLength = function(_, arr) return #arr.payload end,
+        GetObjectArrayElement = function(_, arr, i) return { payload = arr.payload[i + 1] } end,
+        GetObjectClass = function(_, obj)
+            return { payload = { cls_of = obj.payload, is_arr = (obj.payload and obj.payload.is_arr == true) } }
+        end,
+        GetMethodID = function(_, _cls, name) return { m = name, is_static = false } end,
+        GetStaticMethodID = function(_, _cls, name) return { m = "static_" .. name, is_static = true } end,
+        FromReflectedMethod = function(_, m_obj)
+            local p = m_obj.payload
+            local is_st = (math.floor((p.mods or 0) / 8) % 2) == 1
+            return { m = "ref_" .. p.name, is_static = is_st }
+        end,
+        GetIntArrayRegion = function() error("GetIntArrayRegion forbidden!") end,
+        CallObjectMethodA = function(_, target, mid, jargs)
+            local p = target.payload
+            if mid.m == "getClassLoader" then return { payload = { loader = true } } end
+            if mid.m == "loadClass" then return { payload = { java_class = jargs[0].l.payload.jstr } } end
+            if mid.m == "getMethods" then return { payload = dc_methods } end
+            if mid.m == "getDeclaredMethods" then return { payload = {} } end
+            if mid.m == "getName" then return { payload = { jstr = (type(p) == "string") and p or p.name } } end
+            if mid.m == "getParameterTypes" then return { payload = p.params } end
+            if mid.m == "getReturnType" then return { payload = { name = p.ret } } end
+            return nil
+        end,
+        CallStaticObjectMethodA = function(_, _cls, mid, jargs)
+            if mid.m == "ref_getCTMBrightnessValues" then
+                return { payload = { is_arr = true, elems = ctm_curve } }
+            elseif mid.m == "static_get" then
+                local arr_p = jargs[0].l.payload
+                local idx = jargs[1].i
+                return { payload = { num = arr_p.elems[idx + 1] } }
+            end
+            return nil
+        end,
+        CallBooleanMethodA = function(_, target, mid)
+            if mid.m == "isArray" then return (target.payload and target.payload.is_arr) and 1 or 0 end
+            return 0
+        end,
+        CallIntMethodA = function(_, target, mid)
+            if mid.m == "getModifiers" then return target.payload.mods or 0 end
+            if mid.m == "intValue" then return target.payload.num or 0 end
+            return 0
+        end,
+        CallStaticIntMethodA = function(_, _cls, mid, jargs)
+            if mid.m == "ref_getMaxLightValue" then
+                return (jargs[0].i == 6 or jargs[0].i == 7) and 32 or 0
+            elseif mid.m == "ref_getLightValue" then
+                return ch[jargs[0].i] or 0
+            elseif mid.m == "ref_getFrontLightConfigValue" then
+                return cfg_hint
+            elseif mid.m == "static_getLength" then
+                return #jargs[0].l.payload.elems
+            end
+            return 0
+        end,
+        CallStaticBooleanMethodA = function(_, _cls, mid, jargs)
+            if mid.m == "ref_checkCTM" then return 1
+            elseif mid.m == "ref_isLightOn" then return gate_on and 1 or 0
+            elseif mid.m == "ref_openFrontLight" then gate_on = true; return 1
+            elseif mid.m == "ref_closeFrontLight" then gate_on = false; return 1
+            elseif mid.m == "ref_setLightValue" then ch[jargs[0].i] = jargs[1].i; return 1
+            end
+            return 0
+        end,
+    }
+    package.loaded["android"] = {
+        app = { activity = { vm = {}, clazz = { payload = { activity = true } } } },
+        prop = { manufacturer = "Onyx", model = "Tab Mini C" },
+        jni = { context = function(_, _vm, fn) return fn({ env = { [0] = fake_env } }) end },
+    }
+
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:setSetting("frontlight_driver", "auto")
+    OrbitFrontlight._hidden_api_probe = function()
+        return { policy = 1, dc_unlocked = true, can_write_settings = false }
+    end
+
+    -- raw=20 (step 30) reads 94% (NOT 63%!).
+    local st30 = OrbitFrontlight.getState(ui, plugin)
+    eq(st30.b_step, 30, "raw=20 maps to step 30")
+    eq(st30.b_steps, 32)
+    eq(st30.brightness_pct, 94, "step 30/32 reads 94% (not 63%)")
+
+    -- Step 31 -> raw 30 -> 97%; Step 32 -> raw 32 -> 100%.
+    eq(OrbitFrontlight.setBrightnessStep(ui, plugin, 31), true)
+    eq(ch[7], 30, "step 31 writes raw 30")
+    eq(OrbitFrontlight.getState(ui, plugin).brightness_pct, 97, "step 31/32 reads 97%")
+
+    eq(OrbitFrontlight.setBrightnessStep(ui, plugin, 32), true)
+    eq(ch[7], 32, "step 32 writes raw 32")
+    eq(OrbitFrontlight.getState(ui, plugin).brightness_pct, 100)
+
+    -- Exact -1 stepping: 32 -> 31 -> 30 -> 29 writes 32 -> 30 -> 20 -> T[30].
+    OrbitFrontlight.stepBrightness(ui, plugin, -1)
+    eq(ch[7], 30, "32 -> 31 wrote raw 30")
+    OrbitFrontlight.stepBrightness(ui, plugin, -1)
+    eq(ch[7], 20, "31 -> 30 wrote raw 20")
+    OrbitFrontlight.stepBrightness(ui, plugin, -1)
+    eq(ch[7], ctm_curve[30], "30 -> 29 wrote T[30]=" .. ctm_curve[30])
+
+    -- 3. Slider hitbox height & Pan/PanRelease/Swipe gesture tests on LightCard.
+    local card = OrbitFrontlight.open(ui, plugin)
+    truthy(card ~= nil)
+    card:paintTo(newBB(), 0, 0)
+    local b_track = card.tracks.brightness
+    truthy(b_track ~= nil)
+    truthy(b_track.dimen.h >= b_track.btn_h, "track hitbox height >= button height")
+    local tx, ty, tw = b_track.dimen.x, b_track.dimen.y, b_track.dimen.w
+    local r = b_track.knob_outer_r
+
+    -- Pan (start near left -> drag to right) + PanRelease commits release position (not start).
+    card:onPan(nil, { pos = { x = tx + r + 10, y = ty + 10 }, start_pos = { x = tx + r + 10, y = ty + 10 } })
+    card:onPan(nil, { pos = { x = tx + tw - r, y = ty + 10 } })
+    card:onPanRelease(nil, { pos = { x = tx + tw - r, y = ty + 10 } })
+    eq(OrbitFrontlight.getState(ui, plugin).b_step, 32, "Pan/PanRelease committed right end (step 32)")
+
+    -- Fast Swipe starting at left (x = tx + r), east, distance = tw - 2*r commits END (step 32), NOT start (step 0)!
+    card:paintTo(newBB(), 0, 0)
+    b_track = card.tracks.brightness
+    tx, ty, tw = b_track.dimen.x, b_track.dimen.y, b_track.dimen.w
+    r = b_track.knob_outer_r
+    OrbitFrontlight.setBrightnessStep(ui, plugin, 0)
+    local handled = card:onSwipe(nil, {
+        pos = { x = tx + r, y = ty + 10 },
+        direction = "east",
+        distance = tw - 2 * r,
+    })
+    eq(handled, true, "Swipe consumed on track")
+    eq(OrbitFrontlight.getState(ui, plugin).b_step, 32, "Fast east Swipe committed end X (step 32, not start 0)")
+    truthy(OrbitFrontlight.current(ui) ~= nil, "Card stayed open after slider Swipe")
+    card:close()
+
+    -- Cleanup globals.
+    OrbitFrontlight._hidden_api_probe = nil
+    OrbitFrontlight._jni_bridge = nil
+    OrbitFrontlight._is_onyx_fn = nil
+    OrbitFrontlight._clearCache()
+    Device.isAndroid = orig_is_android
+    Device.hasNaturalLight = orig_has_nat
+    package.loaded["android"] = orig_android_mod
     eq(gsettings_writes, 0)
 end)
 

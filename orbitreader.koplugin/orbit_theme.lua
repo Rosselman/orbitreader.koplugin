@@ -1016,12 +1016,18 @@ end
 function Theme.sliderRow(o)
     local p = o.palette or Theme.palette()
     local w = o.w or px(320)
-    local gap = px(11)
+    local gap = px(8)
     local btn_h = 34
     local btn_w = px(38)
+    local hit_h = math.max(px(btn_h), px(42))
     local knob_d = px(18)
     local knob_ring = math.max(1, px(2))
     local knob_outer_r = math.ceil(knob_d / 2) + knob_ring
+
+    local frac = tonumber(o.frac) or 0
+    if o.steps and o.steps >= 1 and o.step ~= nil then
+        frac = tonumber(o.step) / o.steps
+    end
 
     local lbl = Theme.text(o.label or "", { s = 14, b = true, col = p.fg })
     local val = Theme.text(o.value_text or "0%", { s = 13, b = true, col = p.muted })
@@ -1047,13 +1053,13 @@ function Theme.sliderRow(o)
     local track_w = math.max(px(60), w - 2 * btn_w - 2 * gap)
     local track_wgt = Theme.track{
         w = track_w,
-        h = px(btn_h),
+        h = hit_h,
         bar_h = px(8),
         border = 1,
         border_col = INK.g8,
         track = INK.white,
         fill = Theme.isColor() and p.accent or INK.black,
-        frac = clamp(tonumber(o.frac) or 0, 0, 1),
+        frac = clamp(frac, 0, 1),
         palette = p,
         knob = true,
         clamp_knob = true,
@@ -1062,6 +1068,8 @@ function Theme.sliderRow(o)
         knob_ring = INK.white,
     }
     track_wgt.knob_outer_r = knob_outer_r
+    track_wgt.steps = o.steps
+    track_wgt.btn_h = px(btn_h)
     if o.tracks and o.kind then
         o.tracks[o.kind] = track_wgt
     end
