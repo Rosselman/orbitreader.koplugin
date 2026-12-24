@@ -801,12 +801,14 @@ local function resolveDriver(plugin)
     local onyx_w = false
     if isOnyxAndroid() then
         local api_info = probeHiddenApiAndDeviceController()
-        local dc_ok = api_info.dc_unlocked or api_info.policy == 1 or api_info.policy == 2
+        -- Native C/JNI Class.forName has no DEX caller on the stack, so it succeeds
+        -- even when Android ART blocks KOReader's Kotlin Onyx*Controller DEX reflection.
+        -- Only trust hidden_api_policy == 1 or 2 for Kotlin Onyx*Controller probing.
+        local policy_unlocked = (api_info.policy == 1 or api_info.policy == 2)
         for _i, key in ipairs(ONYX_AUTO_ORDER) do
             if key == "onyx_adb" and not api_info.can_write_settings then
                 -- Skip ADB lights controller when WRITE_SETTINGS is unavailable.
-            elseif key ~= "onyx_adb" and not dc_ok then
-                -- Reflection onto DeviceController is blocked by hidden_api_policy.
+            elseif key ~= "onyx_adb" and not policy_unlocked then
                 warmth_blocked = true
                 hint = HIDDEN_API_HINT
             else
@@ -829,7 +831,7 @@ local function resolveDriver(plugin)
                 end
             end
         end
-        if not onyx_ctrl and dc_ok and not OrbitFrontlight._jni_bridge then
+        if not onyx_ctrl and policy_unlocked and not OrbitFrontlight._jni_bridge then
             local fb = probeDeviceControllerFallback()
             if fb and fb.hasWarmth() then
                 onyx_ctrl = fb
@@ -1023,22 +1025,49 @@ function OrbitFrontlight.pctFromTrackPos(track_wgt, x)
     return clampPct((x - d.x) / d.w * 100)
 end
 
---- Builds a compact BookOrbit frontlight card (`[On / Off]` + interactive
---- Brightness & Warmth sliders + optional hidden_api_policy hint). Shared by
---- both `OrbitFrontlight` top floating popover and `OrbitSysMenu` -> `Device`.
+local function findRotationMenuItem(ui)
+    local tabs = ui and ui.menu and ui.menu.tab_item_table
+    if type(tabs) ~= "table" then return nil end
+    local function walk(list, depth)
+        if type(list) ~= "table" or depth > 5 then return nil end
+        for _i, it in ipairs(list) do
+            if type(it) == "table" then
+                if it.id == "screen_rotation" then return it end
+                if type(it.sub_item_table) == "table" then
+                    local hit = walk(it.sub_item_table, depth + 1)
+                    if hit then return hit end
+                end
+            end
+        end
+        return nil
+    end
+    return walk(tabs, 0)
+end
+
+local function canRotateScreen(ui)
+    if Screen.setRotationMode then return true end
+    return findRotationMenuItem(ui) ~= nil
+end
+
+--- Builds a compact BookOrbit frontlight & display card (`[On / Off]`,
+--- Brightness & Warmth sliders, optional hidden_api_policy hint, and
+--- `Full E Ink Refresh` / `Screen Rotation` pills).
 function OrbitFrontlight.buildInlineCard(ui, plugin, width, p, hits, tracks, opts)
     opts = opts or {}
-    local st = opts.state or OrbitFrontlight.getState(ui, plugin)
-    if not st.available and not st.hint then return nil end
+    local display_only = opts.display_only == true
+    local st = display_only
+        and { available = false, has_warmth = false, warmth_blocked = false }
+        or (opts.state or OrbitFrontlight.getState(ui, plugin))
+    if not display_only and not st.available and not st.hint and not opts.show_display_actions then return nil end
     local border = (p.style == "soft") and 0 or Theme.line()
     local pad_h, pad_v = px(14), px(12)
     local inner = width - 2 * (pad_h + border)
     local rows = {}
 
     local title_grp = hgroup({
-        Theme.icon("orbit.sun", px(18)),
+        Theme.icon(display_only and "orbit.refresh" or "orbit.sun", px(18)),
         HorizontalSpan:new{ width = px(7) },
-        Theme.text(_("Frontlight"), { s = opts.title_size or 15, b = true, col = p.fg }),
+        Theme.text(display_only and _("Display") or _("Frontlight"), { s = opts.title_size or 15, b = true, col = p.fg }),
     }, "center")
     local right_items = {}
     if st.available then
@@ -1134,6 +1163,34 @@ function OrbitFrontlight.buildInlineCard(ui, plugin, width, p, hits, tracks, opt
         table.insert(rows, Theme.text(st.hint, { s = 11, col = p.muted, max_w = inner }))
     end
 
+    if opts.show_display_actions then
+        local d_gap = px(8)
+        local has_rot = canRotateScreen(ui)
+        table.insert(rows, VerticalSpan:new{ width = px(12) })
+        if has_rot then
+            local col_w = math.floor((inner - d_gap) / 2)
+            table.insert(rows, hgroup({
+                Theme.pill{
+                    palette = p, hits = hits, h = 38, w = col_w, s = 12, pad_x = 10,
+                    icon = "orbit.refresh", icon_size = 16, label = _("Full E Ink Refresh"),
+                    action = { kind = "fl_refresh_screen" },
+                },
+                HorizontalSpan:new{ width = d_gap },
+                Theme.pill{
+                    palette = p, hits = hits, h = 38, w = inner - col_w - d_gap, s = 12, pad_x = 10,
+                    icon = "orbit.sliders", icon_size = 16, label = _("Screen Rotation"),
+                    action = { kind = "fl_rotate_screen" },
+                },
+            }, "center"))
+        else
+            table.insert(rows, Theme.pill{
+                palette = p, hits = hits, h = 38, w = inner, s = 12, pad_x = 10,
+                icon = "orbit.refresh", icon_size = 16, label = _("Full E Ink Refresh"),
+                action = { kind = "fl_refresh_screen" },
+            })
+        end
+    end
+
     return Theme.RoundedBox:new{
         width = width,
         radius = px(12),
@@ -1208,6 +1265,8 @@ function LightCard:build()
     local inner_card = OrbitFrontlight.buildInlineCard(self.ui, self.plugin, card_w, p, self.hits, self.tracks, {
         title_size = 17,
         show_close = true,
+        show_display_actions = true,
+        display_only = self.display_only == true,
         preview_brightness = self._preview_brightness,
         preview_warmth = self._preview_warmth,
     })
@@ -1281,6 +1340,24 @@ function LightCard:onTap(_args, ges)
     elseif a.kind == "fl_track" then
         self:_applyTrack(a.target, pos.x)
         self:refresh()
+    elseif a.kind == "fl_refresh_screen" then
+        self:close()
+        if UIManager.setDirty then
+            UIManager:setDirty("all", "full")
+        elseif Screen.refreshFull then
+            pcall(Screen.refreshFull, Screen, 0, 0, Screen:getWidth(), Screen:getHeight())
+        end
+    elseif a.kind == "fl_rotate_screen" then
+        local rot = findRotationMenuItem(self.ui)
+        self:close()
+        if rot and type(rot.callback) == "function" then
+            pcall(rot.callback, self.ui.menu)
+        elseif Screen.setRotationMode and Screen.getRotationMode then
+            local cur = Screen:getRotationMode() or 0
+            pcall(Screen.setRotationMode, Screen, (cur + 1) % 4)
+        elseif self.ui and self.ui.handleEvent then
+            pcall(self.ui.handleEvent, self.ui, Event:new("SetRotationMode", ((Screen.getRotationMode and Screen:getRotationMode() or 0) + 1) % 4))
+        end
     end
     return true
 end
@@ -1377,8 +1454,10 @@ function LightCard:onCloseWidget()
 end
 
 -- ------------------------------------------------------- public lifecycle
-function OrbitFrontlight.open(ui, plugin)
-    if not OrbitFrontlight.isAvailable(ui, plugin) then return nil end
+function OrbitFrontlight.open(ui, plugin, opts)
+    opts = opts or {}
+    local display_only = opts.display_only == true
+    if not display_only and not OrbitFrontlight.isAvailable(ui, plugin) then return nil end
     if plugin and plugin.closeAllSurfaces then
         pcall(plugin.closeAllSurfaces, plugin, "frontlight")
     else
@@ -1389,6 +1468,7 @@ function OrbitFrontlight.open(ui, plugin)
     local card = LightCard:new{
         ui = ui,
         plugin = plugin,
+        display_only = display_only,
         palette = plugin and plugin:palette() or Theme.palette(),
     }
     open_cards[ui] = card

@@ -1751,10 +1751,10 @@ end
 print("orbitreader smoke suite")
 
 -- ---------------------------------------------------------------- meta & guard
-test("Meta: _meta.lua exposes name and v1.3.2 version", function()
+test("Meta: _meta.lua exposes name and v1.3.3 version", function()
     local meta = dofile("orbitreader.koplugin/_meta.lua")
     eq(meta.name, "orbitreader")
-    eq(meta.version, "1.3.2")
+    eq(meta.version, "1.3.3")
     truthy(type(meta.fullname) == "string" and meta.fullname ~= "")
     truthy(type(meta.description) == "string" and meta.description ~= "")
 end)
@@ -4195,12 +4195,11 @@ test("Menu hook: toggle permutations restore exact rawget slots, suppress ShowCo
     truthy(OrbitSysMenu.current(ui) ~= nil)
     eq(count("stockshow"), 0)
 
-    -- onRebuildMenu closes and reopens OrbitSysMenu preserving tab state.
+    -- onRebuildMenu closes and reopens OrbitSysMenu in System-only mode.
     local sm = OrbitSysMenu.current(ui)
-    sm:switchMenuTab(2)
     ui.menu:onRebuildMenu()
     sm = OrbitSysMenu.current(ui)
-    truthy(sm ~= nil and sm.active_tab == 2, "reopened on Device tab after rebuild")
+    truthy(sm ~= nil and sm.active_tab == 3, "reopened on System-only view after rebuild")
     eq(count("set_update_item_table"), 2, "rebuilt once after teardownMenu cleared tab_item_table")
     OrbitSysMenu.close(ui)
 
@@ -4276,23 +4275,22 @@ test("SysMenu: Book/Device/System tabs, one-shot setUpdateItemTable & full touch
     eq(count("set_update_item_table"), 1, "never called while tab_item_table non-nil")
     sm:paintTo(newBB(), 0, 0)
 
-    -- Deduplicated SysMenu opens on Device tab by default, with restored BookOrbit pill bar
-    -- and NO header search icon, NO Stock Menu, and NO duplicated HUD Book rows.
-    eq(sm.active_tab, 2, "SysMenu defaults to Device tab")
-    local has_bo_dash = false
+    -- System-only SysMenu keeps header, full-width ← BookOrbit pill, tab_item_table categories,
+    -- and bottom utility pills — NO tab switcher, NO Device tab, NO inline Frontlight card.
+    eq(sm.active_tab, 3, "SysMenu opens directly on System view")
+    local has_bo_dash, has_tab_hit, has_fl_hit = false, false, false
     for _, h in ipairs(sm.hits) do
         local a = h.action
         if a then
             if a.kind == "bo_dashboard" then has_bo_dash = true end
+            if a.kind == "tab" then has_tab_hit = true end
+            if a.kind == "fl_toggle" then has_fl_hit = true end
             truthy(a.kind ~= "header_search", "no duplicate header search icon")
-            if a.kind == "curated" then
-                truthy(a.label ~= "Stock Menu…" and a.label ~= "Typography & Style"
-                    and a.label ~= "Table of Contents" and a.label ~= "Bookmarks & Notes"
-                    and a.label ~= "Search in Book", "no removed shortcut: " .. tostring(a.label))
-            end
         end
     end
-    truthy(has_bo_dash, "← BookOrbit pill button restored in OrbitSysMenu")
+    truthy(has_bo_dash, "← BookOrbit pill button kept in OrbitSysMenu")
+    eq(has_tab_hit, false, "no segmented tab bar in System-only OrbitSysMenu")
+    eq(has_fl_hit, false, "no inline Frontlight card in System-only OrbitSysMenu")
 
     -- Overlay Row 1 exposes compact Sync pill when BookOrbit is available.
     OrbitSysMenu.close(ui)
@@ -4303,23 +4301,18 @@ test("SysMenu: Book/Device/System tabs, one-shot setUpdateItemTable & full touch
     eq(bo_calls[1].quiet, true)
     truthy(count("notification", function(e) return e[1] == "Synced with BookOrbit" end) == 1)
 
-    -- Device tab inline Frontlight card renders & Full E Ink Refresh fires.
-    ui.menu:onShowMenu()
-    sm = OrbitSysMenu.current(ui)
-    sm:paintTo(newBB(), 0, 0)
-    local has_inline_fl = false
-    for _, h in ipairs(sm.hits) do
-        if h.action and h.action.kind == "fl_toggle" then has_inline_fl = true end
-    end
-    truthy(has_inline_fl, "inline Frontlight card shown at top of Device tab")
+    -- Center menu OrbitFrontlight card exposes Full E Ink Refresh & Screen Rotation.
+    local fl = OrbitFrontlight.open(ui, plugin)
+    truthy(fl ~= nil)
+    fl:paintTo(newBB(), 0, 0)
     clearLog()
-    truthy(tapSheetHit(sm, "curated", function(a) return a.label == "Full E Ink Refresh" end))
-    eq(count("refresh_full"), 1)
+    truthy(tapSheetHit(fl, "fl_refresh_screen"), "Full E Ink Refresh pill on OrbitFrontlight")
+    eq(last("dirty")[1], "all")
+    eq(last("dirty")[2], "full")
 
-    -- System tab: action tab `filemanager` omitted, `typeset` drills in, separator filtered.
+    -- System view: action tab `filemanager` omitted, `typeset` drills in, separator filtered.
     ui.menu:onShowMenu()
     sm = OrbitSysMenu.current(ui)
-    sm:switchMenuTab(3)
     sm:paintTo(newBB(), 0, 0)
     local has_fm_tab = false
     for _, h in ipairs(sm.hits) do
@@ -4605,6 +4598,7 @@ test("Frontlight: interactive sliders, top popover, long-press toggle, Onyx JNI 
     eq(OrbitFrontlight.isAvailable(ui, plugin), false)
     local ov_off = openOverlay(ui, plugin)
     eq(pcall(hitCenter, ov_off, "light"), false, "[☼] pill hidden when frontlight_driver = off")
+    truthy(hitCenter(ov_off, "display") ~= nil, "[↻] Display pill shown when frontlight_driver = off")
     ov_off:close()
 
     OrbitFrontlight._jni_bridge = nil
@@ -4932,19 +4926,23 @@ test("OrbitSysMenu: top-hung geometry, scrim lifecycle, header search & BookOrbi
     sm:close()
     local d = last("dirty")
     truthy(d and d[1] == "all" and d[2] == "flashui", "closing top-hung menu triggers flashui full refresh")
-    -- When _bookRows() is empty, SysMenu collapses cleanly to Device | System.
+    -- System-only view always renders expandable category rows & injects OrbitReader if absent.
     local saved_tabs = ui.menu.tab_item_table
     ui.menu.tab_item_table = { { id = "setting", { id = "screen_rotation", text = "Rotation", callback = function() end } } }
     ui.menu:onShowMenu()
     sm = OrbitSysMenu.current(ui)
     sm:paintTo(newBB(), 0, 0)
-    local tab_hits = {}
+    local has_tabs, has_or_injected = false, false
     for _, h in ipairs(sm.hits) do
-        if h.action and h.action.kind == "tab" then table.insert(tab_hits, h.action.index) end
+        if h.action and h.action.kind == "tab" then has_tabs = true end
+        if h.action and h.action.kind == "sys_tab" and h.action.tab.id == "setting" then
+            for _, it in ipairs(h.action.tab) do
+                if type(it) == "table" and it.text == "OrbitReader" then has_or_injected = true end
+            end
+        end
     end
-    eq(#tab_hits, 2, "Book tab collapsed away when empty (Device | System)")
-    eq(tab_hits[1], 2); eq(tab_hits[2], 3)
-    eq(sm.active_tab, 2, "Device tab active")
+    eq(has_tabs, false, "no segmented tab bar in System-only OrbitSysMenu")
+    truthy(has_or_injected, "OrbitReader injected into Settings so Check for updates is always reachable")
     sm:close()
     ui.menu.tab_item_table = saved_tabs
 
@@ -5528,13 +5526,13 @@ test("v1.3.1: ClassLoader.loadClass OnyxColor JNI, clamped slider thumb, no raw 
     eq(OrbitFrontlight.setWarmthPct(ui, plugin, 100), true)
     eq(jni_log.set_w, 255, "(int) signature called cleanly")
 
-    -- Hidden-API policy blocked (-1 / dc_unlocked = false) -> warmth_blocked + clean hint, no legacy fallback!
+    -- Hidden-API policy blocked (-1) -> warmth_blocked + clean hint even if native C/JNI dc_unlocked is true!
     OrbitFrontlight._clearCache()
     OrbitFrontlight._hidden_api_probe = function()
-        return { policy = -1, dc_unlocked = false, can_write_settings = false }
+        return { policy = -1, dc_unlocked = true, can_write_settings = false }
     end
     local blocked_st = OrbitFrontlight.getState(ui, plugin)
-    eq(blocked_st.warmth_blocked, true, "blocked hidden_api_policy flagged warmth_blocked")
+    eq(blocked_st.warmth_blocked, true, "blocked hidden_api_policy flagged warmth_blocked despite native dc_unlocked")
     truthy(blocked_st.hint and blocked_st.hint:find("hidden_api_policy 1", 1, true) ~= nil, "clean hidden_api_policy hint surfaced")
     OrbitFrontlight._hidden_api_probe = nil
 
@@ -5559,7 +5557,7 @@ test("v1.3.1: ClassLoader.loadClass OnyxColor JNI, clamped slider thumb, no raw 
     Device.hasNaturalLight = orig_has_nat
     package.loaded["android"] = orig_android_mod
 
-    -- 4. OrbitSysMenu Device tab renders pill grid with zero checkboxes + active/inactive inversion
+    -- 4. OrbitSysMenu System-only view: BookOrbit pill + File Browser + Exit KOReader + NO tab bar,
     --    and OrbitOverlay -> Menu triggers flashui refresh.
     plugin:setSetting("frontlight_driver", "auto")
     plugin:onReaderReady()
@@ -5575,31 +5573,53 @@ test("v1.3.1: ClassLoader.loadClass OnyxColor JNI, clamped slider thumb, no raw 
     truthy(sm ~= nil)
     clearLog()
     sm:paintTo(newBB(), 0, 0)
-    local has_night_pill, has_wifi_pill, has_bo = false, false, false
-    for _, h in ipairs(sm.hits) do
-        local a = h.action
-        if a and a.kind == "bo_dashboard" then has_bo = true end
-        if a and a.kind == "curated" and a.label == "Night Mode" then has_night_pill = true end
-        if a and a.kind == "curated" and a.label == "Wi-Fi" then has_wifi_pill = true end
-    end
-    for _, e in ipairs(log) do
-        if e.kind == "text" then
-            truthy(tostring(e[1]) ~= "☑" and tostring(e[1]) ~= "☐", "no square checkbox glyph on Device tab")
-        end
-    end
-    truthy(has_bo and has_night_pill and has_wifi_pill, "Device pill grid + BookOrbit pill present")
-    -- v1.3.2: NO This book or Sync in OrbitSysMenu, and OrbitReader Settings is ALWAYS present
-    -- even when missing from KOReader's tab_item_table!
-    local has_or_settings = false
+    local has_bo, has_fb, has_exit = false, false, false
     for _, h in ipairs(sm.hits) do
         local a = h.action
         if a then
             truthy(a.kind ~= "bo_thisbook" and a.kind ~= "bo_sync", "no This book / Sync in OrbitSysMenu")
-            if a.kind == "curated" and a.label == "OrbitReader Settings" then has_or_settings = true end
+            truthy(a.kind ~= "tab", "no tab bar in System-only OrbitSysMenu")
+            if a.kind == "bo_dashboard" then has_bo = true end
+            if a.kind == "curated" and a.label == "KOReader File Browser" then has_fb = true end
+            if a.kind == "curated" and a.label == "Exit KOReader" then has_exit = true end
         end
     end
-    truthy(has_or_settings, "OrbitReader Settings always present on Device tab")
+    truthy(has_bo and has_fb and has_exit, "BookOrbit + File Browser + Exit KOReader present")
     sm:close()
+
+    -- 5. Pixel-level Theme.BatteryIcon test: contiguous solid mid-row fill at 0,1,15,48,50,75,100%.
+    for _, pct in ipairs({ 0, 1, 15, 48, 50, 75, 100 }) do
+        local grid = {}
+        local pbb = newBB(64, 32)
+        function pbb:paintRect(rx, ry, rw, rh, col)
+            for py = ry, ry + rh - 1 do
+                grid[py] = grid[py] or {}
+                for px_ = rx, rx + rw - 1 do
+                    grid[py][px_] = col
+                end
+            end
+        end
+        function pbb:paintRoundedRect() error("BatteryIcon must use pure scanlines, not paintRoundedRect") end
+        local bi = Theme.BatteryIcon:new{ capacity = pct, charging = (pct == 48), fg = BB.COLOR_BLACK }
+        bi:paintTo(pbb, 10, 10)
+        local bw, bh, _nw, _nh, b, _r, ipad = bi:_dims()
+        bw, bh = math.max(8, math.floor(bw + 0.5)), math.max(6, math.floor(bh + 0.5))
+        b = math.max(1, math.floor(b + 0.5))
+        ipad = math.max(1, math.floor(ipad + 0.5))
+        local cav_w = math.max(1, bw - 2 * b)
+        local fill_x = 10 + b + ipad
+        local max_fw = math.max(1, cav_w - 2 * ipad)
+        local fill_w = pct > 0 and math.max(1, math.floor(max_fw * pct / 100 + 0.5)) or 0
+        local mid_y = 10 + math.floor(bh / 2)
+        -- Every filled pixel on the mid-row must be contiguous solid black (no white halo/slit cutout).
+        for px_ = fill_x, fill_x + fill_w - 1 do
+            eq(grid[mid_y][px_], BB.COLOR_BLACK, "BatteryIcon solid fill at pct=" .. pct .. " x=" .. px_)
+        end
+        -- Every unfilled cavity pixel to the right of fill must be pure white (no stray track rail).
+        for px_ = fill_x + fill_w, 10 + bw - b - 1 do
+            eq(grid[mid_y][px_], BB.COLOR_WHITE, "BatteryIcon clean cavity at pct=" .. pct .. " x=" .. px_)
+        end
+    end
 
     -- Full source scan: zero user-facing "Stock" / "Stock…" button labels anywhere in orbitreader.koplugin/*.lua.
     local ls = io.popen("ls -1 orbitreader.koplugin/*.lua")

@@ -250,6 +250,8 @@ function OrbitOverlay:buildTop(st, inner, gap)
     local controls = {}
     if st.has_light then
         table.insert(controls, { kind = "light", icon = "orbit.light", label = _("Light"), active = st.light_on })
+    else
+        table.insert(controls, { kind = "display", icon = "orbit.refresh", label = _("Display") })
     end
     if st.has_wifi then
         table.insert(controls, { kind = "wifi", icon = st.wifi_on and "orbit.wifi" or "orbit.wifi-off",
@@ -547,6 +549,11 @@ function OrbitOverlay:onAction(action, pos)
             elseif ui.devicelistener then
                 ui:handleEvent(Event:new("ShowFlDialog"))
             end
+        end)
+    elseif kind == "display" then
+        self:closeAnd(function()
+            local Fl = frontlightMod()
+            if Fl and Fl.open then Fl.open(ui, self.plugin, { display_only = true }) end
         end)
     elseif kind == "wifi" then
         self:closeAnd(function()

@@ -242,7 +242,7 @@ local SysMenu = InputContainer:extend{
     anchor = "top",
     backdrop = true,
     backdrop_bb = nil,
-    active_tab = 2, -- 1=Book (when non-empty), 2=Device (default), 3=System
+    active_tab = 3, -- System-only view (BookOrbit return pill + tab_item_table categories + bottom pills)
     page = 1,
     tab_item_table = nil,
     item_table = nil,
@@ -533,14 +533,39 @@ end
 function SysMenu:_systemRootRows()
     local plugin = self.plugin
     local rows = {}
+    local orbit_found = findMenuItem(self.tab_item_table, "orbitreader", "OrbitReader") ~= nil
+    local fallback_orbit = nil
+    if not orbit_found and plugin and type(plugin.addToMainMenu) == "function" then
+        local tmp = {}
+        local ok_m = pcall(plugin.addToMainMenu, plugin, tmp)
+        if ok_m and type(tmp.orbitreader) == "table" and hasSubmenu(tmp.orbitreader) then
+            fallback_orbit = tmp.orbitreader
+        end
+    end
+
+    local injected = false
     for i, tab in ipairs(self.tab_item_table) do
         if type(tab) == "table" and #tab > 0 then
             local label = TAB_TITLES[tab.id] or tab.title or tab.id or ("Menu " .. i)
             local icon = TAB_ICONS[tab.id] or "orbit.menu"
+            local tab_ref = tab
+            if fallback_orbit and not injected and (tab.id == "setting" or tab.id == "tools") then
+                -- Clone shallowly so stock tab_item_table is never mutated.
+                tab_ref = { id = tab.id, title = tab.title }
+                for j, item in ipairs(tab) do tab_ref[j] = item end
+                table.insert(tab_ref, fallback_orbit)
+                injected = true
+            end
             table.insert(rows, {
-                kind = "sys_tab", icon = icon, label = label, tab = tab,
+                kind = "sys_tab", icon = icon, label = label, tab = tab_ref,
             })
         end
+    end
+    if fallback_orbit and not injected then
+        table.insert(rows, {
+            kind = "sys_tab", icon = "orbit.style", label = _("OrbitReader"),
+            tab = resolveSubmenu(fallback_orbit) or {},
+        })
     end
     table.insert(rows, {
         kind = "curated", icon = "orbit.book", label = _("KOReader File Browser"),
@@ -569,8 +594,6 @@ function SysMenu:_systemRootRows()
 end
 
 function SysMenu:_activeRows()
-    if self.active_tab == 1 then return self:_bookRows(), false end
-    if self.active_tab == 2 then return self:_deviceRows(), false end
     if #self.nav_stack > 0 then
         return filterItems(self.nav_stack[#self.nav_stack].items), true
     end
@@ -825,36 +848,11 @@ function SysMenu:build()
         right_grp,
     }, "center")
 
-    -- Collapse Book tab cleanly when no non-HUD book utilities remain.
-    local book_rows = self:_bookRows()
-    local has_book_tab = #book_rows > 0
-    if (not has_book_tab) and self.active_tab == 1 then
-        self.active_tab = 2
-    end
-    local tab_items, tab_map, selected_seg
-    if has_book_tab then
-        tab_items = { { label = _("Book") }, { label = _("Device") }, { label = _("System") } }
-        tab_map = { 1, 2, 3 }
-        selected_seg = self.active_tab
-    else
-        tab_items = { { label = _("Device") }, { label = _("System") } }
-        tab_map = { 2, 3 }
-        selected_seg = (self.active_tab == 3) and 2 or 1
-    end
-    local tabs = Theme.segmented{
-        palette = p, w = inner, h = 38, s = 13, hits = self.hits,
-        selected = selected_seg,
-        items = tab_items,
-        action_for = function(i) return { kind = "tab", index = tab_map[i] } end,
-    }
-    local parts = {
-        header,
-        VerticalSpan:new{ width = gap },
-        tabs,
-    }
-    local chrome_h = 2 * pad_v + v_borders + header:getSize().h + gap + tabs:getSize().h + gap
+    self.active_tab = 3
+    local parts = { header }
+    local chrome_h = 2 * pad_v + v_borders + header:getSize().h + gap
 
-    -- BookOrbit return pill (This book & Sync stay exclusively on OrbitOverlay).
+    -- Full-width ← BookOrbit return pill directly below header (matching v1.3.2 System view).
     local bo_avail = self.plugin and self.plugin.Bridge and self.plugin.Bridge.available and self.plugin.Bridge.available(ui)
     local bo_bar = nil
     if bo_avail or (self.plugin and self.plugin.Bridge) then
@@ -868,24 +866,6 @@ function SysMenu:build()
         table.insert(parts, VerticalSpan:new{ width = px(8) })
         table.insert(parts, bo_bar)
         chrome_h = chrome_h + bo_bar:getSize().h + px(8)
-    end
-
-    -- Inline BookOrbit Frontlight & Warmth sliders at top of Device tab.
-    if self.active_tab == 2 then
-        local Fl = frontlightMod()
-        if Fl and Fl.buildInlineCard and Fl.isAvailable and Fl.isAvailable(ui, self.plugin) then
-            local fl_card = Fl.buildInlineCard(ui, self.plugin, inner, p, self.hits, self.tracks, {
-                title_size = 14,
-                show_close = false,
-                preview_brightness = self._preview_brightness,
-                preview_warmth = self._preview_warmth,
-            })
-            if fl_card then
-                table.insert(parts, VerticalSpan:new{ width = gap })
-                table.insert(parts, fl_card)
-                chrome_h = chrome_h + fl_card:getSize().h + gap
-            end
-        end
     end
 
     -- Optional System drill-down breadcrumb bar.
@@ -1332,13 +1312,10 @@ function OrbitSysMenu.open(ui, plugin, initial_tab_or_state)
     end
     OrbitSysMenu.close(ui)
 
-    local tab = 2 -- Default to Device tab (Book tab holds only non-HUD utilities).
+    local tab = 3 -- System-only view.
     local state = nil
     if type(initial_tab_or_state) == "table" then
         state = initial_tab_or_state
-        tab = state.tab or 2
-    elseif type(initial_tab_or_state) == "number" then
-        tab = Theme.clamp(initial_tab_or_state, 1, 3)
     end
 
     local sm = SysMenu:new{

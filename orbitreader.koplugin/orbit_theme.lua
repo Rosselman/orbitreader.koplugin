@@ -1102,23 +1102,66 @@ function BatteryIcon:getSize()
     return Geom:new{ w = bw + nw, h = bh }
 end
 
+--- Pure scanline filled rounded rectangle using horizontal bb:paintRect spans
+--- only (zero paintCircle / paintRoundedRect calls, zero overlapping rects).
+local function paintFilledRoundedRect(bb, x, y, w, h, r, color)
+    w, h = math.floor(w or 0), math.floor(h or 0)
+    x, y = math.floor(x or 0), math.floor(y or 0)
+    if w <= 0 or h <= 0 or not color then return end
+    r = math.max(0, math.min(math.floor(r or 0), math.floor(w / 2), math.floor(h / 2)))
+    if r == 0 then
+        Theme.fillRect(bb, x, y, w, h, color)
+        return
+    end
+    -- Center solid band (excludes the r top rows and r bottom rows).
+    local mid_h = h - 2 * r
+    if mid_h > 0 then
+        Theme.fillRect(bb, x, y + r, w, mid_h, color)
+    end
+    -- Symmetric 1 px horizontal scanlines for rounded top and bottom corners.
+    for row = 0, r - 1 do
+        local dy = r - row - 0.5
+        local dx = math.floor(math.sqrt(math.max(0, r * r - dy * dy)) + 0.5)
+        local inset = r - dx
+        local sw = w - 2 * inset
+        if sw > 0 then
+            Theme.fillRect(bb, x + inset, y + row, sw, 1, color)
+            Theme.fillRect(bb, x + inset, y + h - 1 - row, sw, 1, color)
+        end
+    end
+end
+Theme.paintFilledRoundedRect = paintFilledRoundedRect
+
 function BatteryIcon:paintTo(bb, x, y)
     local bw, bh, nw, nh, b, r, inner_pad = self:_dims()
+    bw, bh = math.max(8, math.floor(bw + 0.5)), math.max(6, math.floor(bh + 0.5))
+    nw, nh = math.max(1, math.floor(nw + 0.5)), math.max(2, math.floor(nh + 0.5))
+    b = math.max(1, math.floor(b + 0.5))
+    inner_pad = math.max(1, math.floor(inner_pad + 0.5))
+    x, y = math.floor(x + 0.5), math.floor(y + 0.5)
     self.dimen = Geom:new{ x = x, y = y, w = bw + nw, h = bh }
+
     local outline_col = self.fg or INK.black
-    Theme.strokeRounded(bb, x, y, bw, bh, b, outline_col, r)
+    local bg_col = INK.white
+    local outer_r = math.max(1, math.min(math.floor(r + 0.5), math.floor(bh / 2)))
+    -- 1. Outer rounded shell.
+    paintFilledRoundedRect(bb, x, y, bw, bh, outer_r, outline_col)
+    -- 2. Clean solid white interior cavity.
+    local cav_x, cav_y = x + b, y + b
+    local cav_w, cav_h = math.max(1, bw - 2 * b), math.max(1, bh - 2 * b)
+    paintFilledRoundedRect(bb, cav_x, cav_y, cav_w, cav_h, math.max(0, outer_r - b), bg_col)
+    -- 3. Right '+' terminal nub.
     Theme.fillRect(bb, x + bw, y + math.floor((bh - nh) / 2), nw, nh, outline_col)
+    -- 4. Pure solid charge bar (never Theme.paintTrack, no rail/thumb/halo cutout).
     local cap = clamp(tonumber(self.capacity) or 0, 0, 100)
-    local max_fw = math.max(1, bw - 2 * b - 2 * inner_pad)
-    local fh = math.max(1, bh - 2 * b - 2 * inner_pad)
+    local fill_x = cav_x + inner_pad
+    local fill_y = cav_y + inner_pad
+    local max_fw = math.max(1, cav_w - 2 * inner_pad)
+    local fh = math.max(1, cav_h - 2 * inner_pad)
     local fill_w = cap > 0 and math.max(1, math.floor(max_fw * cap / 100 + 0.5)) or 0
     if fill_w > 0 then
         local fill_col = self.charging and (self.charging_col or outline_col) or outline_col
-        Theme.fillRounded(bb, x + b + inner_pad, y + b + inner_pad, fill_w, fh, fill_col, math.min(px(1), math.floor(fh / 2)))
-        if self.charging and fill_w >= 4 then
-            Theme.fillRect(bb, x + b + inner_pad + math.floor(fill_w / 2), y + b + inner_pad + 1,
-                math.max(1, Theme.hair()), math.max(1, fh - 2), INK.white)
-        end
+        paintFilledRoundedRect(bb, fill_x, fill_y, fill_w, fh, math.min(1, math.floor(fh / 2)), fill_col)
     end
 end
 
