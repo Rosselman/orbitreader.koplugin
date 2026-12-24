@@ -447,11 +447,11 @@ local function openResultsSheet(ui, rs, plugin, st, not_cached, stock_fn)
             local cw = inner - 2 * pad_h
 
             local page_txt = Theme.text(page_lbl, { s = 12, b = true, col = p.muted })
-            local ch_max = math.max(px(40), cw - page_txt:getSize().w - px(12))
+            local ch_max = math.max(0, cw - page_txt:getSize().w - px(12))
             local ch_txt = Theme.text((chapter ~= "") and chapter or _("Match"), {
                 s = 12, b = true, col = p.secondary, max_w = ch_max,
             })
-            local meta_sp = math.max(px(6), cw - ch_txt:getSize().w - page_txt:getSize().w)
+            local meta_sp = math.max(0, cw - ch_txt:getSize().w - page_txt:getSize().w)
             local meta = hgroup({ ch_txt, HorizontalSpan:new{ width = meta_sp }, page_txt }, "center")
 
             local snippet_h = math.max(px(28), row_h - 2 * pad_v - meta:getSize().h - px(4))

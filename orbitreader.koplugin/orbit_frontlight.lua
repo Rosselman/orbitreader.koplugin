@@ -50,14 +50,22 @@ OrbitFrontlight._is_onyx_fn = nil -- function() -> boolean
 OrbitFrontlight._hidden_api_probe = nil -- function() -> { policy = int, dc_unlocked = bool, can_write_settings = bool }
 
 local ONYX_CLASSES = {
-    onyx_ctm = "org.koreader.launcher.device.lights.OnyxCtmController",
     onyx_sdk = "org.koreader.launcher.device.lights.OnyxSdkLightsController",
     onyx_warmth = "org.koreader.launcher.device.lights.OnyxWarmthController",
     onyx_adb = "org.koreader.launcher.device.lights.OnyxAdbLightsController",
     onyx_color = "org.koreader.launcher.device.lights.OnyxColorController", -- legacy Nova 3 Color cold-only sysfs
 }
+-- Upstream Onyx SDK / DeviceController constants (OnyxSdkLightsController.kt:11-16).
+local LIGHT_TYPE_FL = 1
+local LIGHT_TYPE_CTM_WARM = 2
+local LIGHT_TYPE_CTM_COLD = 3
+local LIGHT_TYPE_CTM_ALL = 4
+local LIGHT_TYPE_TEMP = 6       -- CTM color temperature (warmth) on Tab Mini C & modern CTM
+local LIGHT_TYPE_CTM_BR = 7     -- CTM brightness on Tab Mini C & modern CTM
+
 -- Legacy cold-only OnyxColorController is excluded from auto probing.
-local ONYX_AUTO_ORDER = { "onyx_direct", "onyx_ctm", "onyx_sdk", "onyx_warmth", "onyx_adb" }
+-- Non-existent OnyxCtmController removed; onyx_direct implements DeviceController directly.
+local ONYX_AUTO_ORDER = { "onyx_direct", "onyx_sdk", "onyx_warmth", "onyx_adb" }
 local ONYX_DEVICE_CONTROLLER = "android.onyx.hardware.DeviceController"
 
 local HIDDEN_API_HINT = _('Run "adb shell settings put global hidden_api_policy 1" via USB to unlock Boox frontlight.')
@@ -686,7 +694,32 @@ local function writeSettingsSystemInt(jni, activity_clazz, key, value)
     return ok
 end
 
--- ------------------------------------------- direct CTM DeviceController
+local function readIntArray(jni, jarr)
+    local env = jni and jni.env and jni.env[0]
+    if not (env and jarr and env.GetArrayLength) then return nil end
+    local ok_n, n = pcall(env.GetArrayLength, jni.env, jarr)
+    n = ok_n and tonumber(n) or 0
+    if n <= 0 then return {} end
+    if type(jarr) == "table" and type(jarr[1]) == "number" then
+        local out = {}
+        for i = 1, n do out[i] = jarr[i] end
+        return out
+    end
+    if env.GetIntArrayRegion and has_ffi and ffi then
+        local ok_b, buf = pcall(ffi.new, "int32_t[?]", n)
+        if ok_b and buf then
+            local ok_r = pcall(env.GetIntArrayRegion, jni.env, jarr, 0, n, buf)
+            if ok_r and not clearPendingException(jni) then
+                local out = {}
+                for i = 1, n do out[i] = tonumber(buf[i - 1]) or 0 end
+                return out
+            end
+        end
+    end
+    return nil
+end
+
+-- ------------------------------------------- direct DeviceController (upstream OnyxSdkLightsController.kt parity)
 local function createOnyxDirectController()
     local ok_a, is_android = pcall(function() return Device.isAndroid and Device:isAndroid() == true end)
     if not (ok_a and is_android) then return nil, "not android" end
@@ -703,112 +736,222 @@ local function createOnyxDirectController()
             local dc_cls, err = loadClassWithActivityLoader(jni, activity_clazz, ONYX_DEVICE_CONTROLLER)
             if not dc_cls then out_err = err; return end
             local methods = inspectClassMethods(jni, dc_cls, true)
-            local fields = inspectLightTypeFields(jni, dc_cls)
-            local get_lv = findMethodEntry(methods, "getLightValue", 1, true)
-            local set_lv = findMethodEntry(methods, "setLightValue", 2, true)
-            local cold_type = fields.LIGHT_TYPE_CTM_COLD or fields.LIGHT_TYPE_COLD or fields.LIGHT_TYPE_FRONT_LIGHT or nil
-            local warm_type = fields.LIGHT_TYPE_CTM_WARM or fields.LIGHT_TYPE_WARM or nil
 
-            if not (get_lv and set_lv and (cold_type or warm_type)) then
-                -- Fallback: inspect cold/warm pair via Settings.System cross-check.
-                local sys_cold = readSettingsSystemInt(jni, activity_clazz, "screen_cold_brightness", -1)
-                local sys_warm = readSettingsSystemInt(jni, activity_clazz, "screen_warm_brightness", -1)
-                if get_lv and set_lv then
-                    for fname, fid in pairs(fields) do
-                        local lv = jniCallA(jni, dc_cls,
-                            get_lv.method_id or env.GetStaticMethodID(jni.env, dc_cls, "getLightValue", "(I)I"),
-                            "int", true, { { kind = "int", value = fid } })
-                        if type(lv) == "number" then
-                            if not cold_type and sys_cold >= 0 and lv == sys_cold and fname:lower():find("cold", 1, true) then
-                                cold_type = fid
-                            elseif not warm_type and sys_warm >= 0 and lv == sys_warm and fname:lower():find("warm", 1, true) then
-                                warm_type = fid
-                            end
-                        end
-                    end
+            local function resolveStatic(name, param_count, sig, ret_kind)
+                local e = findMethodEntry(methods, name, param_count, true)
+                local mid = e and e.method_id or nil
+                if not mid and env.GetStaticMethodID then
+                    mid = env.GetStaticMethodID(jni.env, dc_cls, name, sig)
+                    if clearPendingException(jni) then mid = nil end
                 end
+                if not mid then return nil, ret_kind end
+                return mid, (e and e.ret_kind) or ret_kind
             end
 
-            if not (get_lv and set_lv and cold_type and warm_type) then
+            local get_mid, get_rk = resolveStatic("getLightValue", 1, "(I)I", "int")
+            if not get_mid then get_mid, get_rk = resolveStatic("getLightValues", 1, "(I)I", "int") end
+            local max_mid, max_rk = resolveStatic("getMaxLightValue", 1, "(I)I", "int")
+            if not max_mid then max_mid, max_rk = resolveStatic("getMaxLightValues", 1, "(I)I", "int") end
+            local set_mid, set_rk = resolveStatic("setLightValue", 2, "(II)Z", "bool")
+            if not set_mid then set_mid, set_rk = resolveStatic("setLightValues", 2, "(II)Z", "bool") end
+            if not (get_mid and set_mid) then
                 deleteGlobalRef(jni, dc_cls)
-                out_err = "DeviceController CTM channels unavailable"
+                out_err = "DeviceController getLightValue/setLightValue unavailable"
                 return
             end
 
-            local get_mid = get_lv.method_id or env.GetStaticMethodID(jni.env, dc_cls, "getLightValue", "(I)I")
-            local set_mid = set_lv.method_id or env.GetStaticMethodID(jni.env, dc_cls, "setLightValue", "(II)Z")
-            local set_ret = set_lv.ret_kind or "bool"
+            local open_mid, open_rk = resolveStatic("openFrontLight", 1, "(I)Z", "bool")
+            local close_mid, close_rk = resolveStatic("closeFrontLight", 1, "(I)Z", "bool")
+            local is_on_mid, is_on_rk = resolveStatic("isLightOn", 2, "(Landroid/content/Context;I)Z", "bool")
+            local is_on_ctx = (is_on_mid ~= nil)
+            if not is_on_mid then
+                is_on_mid, is_on_rk = resolveStatic("isLightOn", 1, "(I)Z", "bool")
+            end
+            local check_ctm_mid, check_ctm_rk = resolveStatic("checkCTM", 0, "()Z", "bool")
+            local has_fl_mid, has_fl_rk = resolveStatic("hasFLBrightness", 1, "(Landroid/content/Context;)Z", "bool")
+            local has_ctm_mid, has_ctm_rk = resolveStatic("hasCTMBrightness", 1, "(Landroid/content/Context;)Z", "bool")
 
-            -- Determine actual channel max (32 vs 255).
-            local channel_max = 255
-            local max_fn = findMethodEntry(methods, "getMaxLightValue", 1, true)
-                or findMethodEntry(methods, "getMaxLightValue", 0, true)
-            if max_fn then
-                local mm = max_fn.method_id or env.GetStaticMethodID(jni.env, dc_cls, "getMaxLightValue",
-                    max_fn.param_count == 1 and "(I)I" or "()I")
-                local args = max_fn.param_count == 1 and { { kind = "int", value = cold_type } } or nil
-                local mv = mm and jniCallA(jni, dc_cls, mm, "int", true, args) or nil
-                if type(mv) == "number" and mv > 0 then channel_max = mv end
+            local function getMaxRaw(t)
+                if not max_mid then return nil end
+                local v, e = jniCallA(jni, dc_cls, max_mid, max_rk or "int", true, { { kind = "int", value = t } })
+                if not e and type(v) == "number" and v > 0 then return v end
+                return nil
+            end
+
+            local function probeValuesArray(getter_name)
+                local mid = resolveStatic(getter_name, 1, "(Landroid/content/Context;)[I", "obj")
+                if not mid then return nil end
+                local jarr, e = jniCallA(jni, dc_cls, mid, "obj", true, { { kind = "obj", value = activity_clazz } })
+                if e or not jarr then return nil end
+                local vals = readIntArray(jni, jarr)
+                deleteLocalRef(jni, jarr)
+                return vals
+            end
+
+            -- Exact BrightnessDetector priority (OnyxSdkLightsController.kt:127-148):
+            --   1. checkCTM() or max(TEMP=6) > 0     -> CTM (BR=7, TEMP=6, switch=4)
+            --   2. hasFLBrightness(ctx)               -> FL  (FL=1, switch=1)
+            --   3. hasCTMBrightness(ctx) or max(2)>0  -> WARM_AND_COLD (COLD=3, WARM=2, switch=3)
+            local is_ctm = false
+            if check_ctm_mid then
+                local r, e = jniCallA(jni, dc_cls, check_ctm_mid, check_ctm_rk or "bool", true, nil)
+                is_ctm = (not e) and (r == true)
+            end
+            local has_fl = false
+            if has_fl_mid then
+                local r, e = jniCallA(jni, dc_cls, has_fl_mid, has_fl_rk or "bool", true, { { kind = "obj", value = activity_clazz } })
+                has_fl = (not e) and (r == true)
+            end
+            local has_ctm_br = false
+            if has_ctm_mid then
+                local r, e = jniCallA(jni, dc_cls, has_ctm_mid, has_ctm_rk or "bool", true, { { kind = "obj", value = activity_clazz } })
+                has_ctm_br = (not e) and (r == true)
+            end
+
+            local max_temp = getMaxRaw(LIGHT_TYPE_TEMP)
+            local max_ctm_br = getMaxRaw(LIGHT_TYPE_CTM_BR)
+            local max_warm = getMaxRaw(LIGHT_TYPE_CTM_WARM)
+            local max_cold = getMaxRaw(LIGHT_TYPE_CTM_COLD)
+            local max_fl = getMaxRaw(LIGHT_TYPE_FL)
+
+            local onyx_mode, b_type, w_type, switch_ch, has_w
+            local b_max, w_max
+            if is_ctm or (max_temp and max_temp > 0) or (max_ctm_br and max_ctm_br > 0) then
+                onyx_mode = "CTM"
+                b_type = LIGHT_TYPE_CTM_BR    -- 7
+                w_type = LIGHT_TYPE_TEMP      -- 6
+                switch_ch = LIGHT_TYPE_CTM_ALL -- 4
+                has_w = true
+                b_max = max_ctm_br
+                w_max = max_temp
+            elseif has_fl then
+                onyx_mode = "FL"
+                b_type = LIGHT_TYPE_FL        -- 1
+                w_type = nil
+                switch_ch = LIGHT_TYPE_FL     -- 1
+                has_w = false
+                b_max = max_fl
+                w_max = 0
+            elseif has_ctm_br or (max_warm and max_warm > 0) or (max_cold and max_cold > 0) then
+                onyx_mode = "WARM_AND_COLD"
+                b_type = LIGHT_TYPE_CTM_COLD  -- 3
+                w_type = LIGHT_TYPE_CTM_WARM  -- 2
+                switch_ch = LIGHT_TYPE_CTM_COLD -- 3
+                has_w = true
+                b_max = max_cold
+                w_max = max_warm
+            else
+                deleteGlobalRef(jni, dc_cls)
+                out_err = "DeviceController reported no supported light channels"
+                return
+            end
+
+            -- Check optional discrete lookup tables when getMaxLightValue is missing/0.
+            local b_vals = (onyx_mode == "CTM") and probeValuesArray("getCTMBrightnessValues")
+                or (onyx_mode == "FL") and probeValuesArray("getFLBrightnessValues")
+                or probeValuesArray("getColdLightValues")
+            local w_vals = has_w and probeValuesArray("getWarmLightValues") or nil
+            if not b_max then
+                if b_vals and #b_vals > 0 then b_max = #b_vals - 1 else b_max = 255 end
+            end
+            if has_w and not w_max then
+                if w_vals and #w_vals > 0 then w_max = #w_vals - 1 else w_max = b_max end
             end
 
             local function readChannel(t)
                 local v = 0
                 android.jni:context(vm, function(j)
-                    local r, e = jniCallA(j, dc_cls, get_mid, "int", true, { { kind = "int", value = t } })
+                    local r, e = jniCallA(j, dc_cls, get_mid, get_rk or "int", true, { { kind = "int", value = t } })
                     if not e and type(r) == "number" then v = r end
                 end)
                 return v
             end
 
-            local function writeChannel(t, val, sys_key)
+            local function isChannelOn(ch)
+                if not is_on_mid then return nil end
+                local on = nil
                 android.jni:context(vm, function(j)
-                    jniCallA(j, dc_cls, set_mid, set_ret, true, {
+                    local args = is_on_ctx
+                        and { { kind = "obj", value = activity_clazz }, { kind = "int", value = ch } }
+                        or { { kind = "int", value = ch } }
+                    local r, e = jniCallA(j, dc_cls, is_on_mid, is_on_rk or "bool", true, args)
+                    if not e then on = (r == true) end
+                end)
+                return on
+            end
+
+            local function ensureOpen(ch)
+                if not open_mid then return end
+                local on = isChannelOn(ch)
+                if on == true then return end
+                android.jni:context(vm, function(j)
+                    jniCallA(j, dc_cls, open_mid, open_rk or "bool", true, { { kind = "int", value = ch } })
+                end)
+            end
+
+            local function closeChannel(ch)
+                if not close_mid then return end
+                android.jni:context(vm, function(j)
+                    jniCallA(j, dc_cls, close_mid, close_rk or "bool", true, { { kind = "int", value = ch } })
+                end)
+            end
+
+            local function writeChannel(t, val)
+                val = math.floor(tonumber(val) or 0)
+                android.jni:context(vm, function(j)
+                    jniCallA(j, dc_cls, set_mid, set_rk or "bool", true, {
                         { kind = "int", value = t },
-                        { kind = "int", value = round(val) },
+                        { kind = "int", value = val },
                     })
-                    if sys_key then
-                        writeSettingsSystemInt(j, activity_clazz, sys_key, round(val))
-                    end
                 end)
             end
 
             ctrl = {
                 name = "onyx_direct",
-                is_ctm_mixed = true,
-                channel_max = channel_max,
-                cold_type = cold_type,
-                warm_type = warm_type,
+                onyx_mode = onyx_mode,
+                b_type = b_type,
+                w_type = w_type,
+                switch_ch = switch_ch,
+                b_values = b_vals,
+                w_values = w_vals,
                 min_brightness = 0,
-                max_brightness = channel_max,
+                max_brightness = b_max,
                 min_warmth = 0,
-                max_warmth = channel_max,
-                hasWarmth = function() return true end,
-                getMixedState = function()
-                    local cold = readChannel(cold_type)
-                    local warm = readChannel(warm_type)
-                    local b_pct, w_pct = OrbitFrontlight.ctmMixToPct(cold, warm, channel_max)
-                    return b_pct, w_pct, cold, warm
+                max_warmth = has_w and w_max or 0,
+                hasWarmth = function() return has_w end,
+                isOn = function()
+                    local gate = isChannelOn(switch_ch)
+                    if gate == false then return false end
+                    return readChannel(b_type) > 0
                 end,
-                setMixedState = function(_s, b_pct, w_pct)
-                    local cold, warm = OrbitFrontlight.pctToCtmMix(b_pct, w_pct, channel_max)
-                    writeChannel(cold_type, cold, "screen_cold_brightness")
-                    writeChannel(warm_type, warm, "screen_warm_brightness")
+                openGate = function()
+                    ensureOpen(switch_ch)
+                end,
+                closeGate = function()
+                    closeChannel(switch_ch)
                 end,
                 getBrightness = function()
-                    local b_pct = OrbitFrontlight.ctmMixToPct(readChannel(cold_type), readChannel(warm_type), channel_max)
-                    return round(b_pct / 100 * channel_max)
+                    return readChannel(b_type)
                 end,
-                setBrightness = function(self_, hw)
-                    local _b, w_pct = self_:getMixedState()
-                    self_:setMixedState(clampPct((tonumber(hw) or 0) / channel_max * 100), w_pct)
+                setBrightness = function(_self, hw_val)
+                    local v = Theme.clamp(round(tonumber(hw_val) or 0), 0, b_max)
+                    if v <= 0 then
+                        closeChannel(switch_ch)
+                        writeChannel(b_type, 0)
+                    else
+                        ensureOpen(switch_ch)
+                        writeChannel(b_type, v)
+                    end
                 end,
                 getWarmth = function()
-                    local _b, w_pct = OrbitFrontlight.ctmMixToPct(readChannel(cold_type), readChannel(warm_type), channel_max)
-                    return round(w_pct / 100 * channel_max)
+                    if not (has_w and w_type) then return 0 end
+                    return readChannel(w_type)
                 end,
-                setWarmth = function(self_, hw)
-                    local b_pct = self_:getMixedState()
-                    self_:setMixedState(b_pct, clampPct((tonumber(hw) or 0) / channel_max * 100))
+                setWarmth = function(_self, hw_val)
+                    if not (has_w and w_type) then return end
+                    -- Never call closeFrontLight when setting warmth/temperature to 0!
+                    local v = Theme.clamp(round(tonumber(hw_val) or 0), 0, w_max)
+                    writeChannel(w_type, v)
                 end,
             }
         end)
@@ -930,6 +1073,7 @@ local function createAndroidJniController(class_key)
             local set_b_mid, set_b_act, set_b_rk = resolveSetter("setBrightness")
             local get_w_mid, get_w_act, get_w_rk = resolveGetter("getWarmth", "int")
             local set_w_mid, set_w_act, set_w_rk = resolveSetter("setWarmth")
+            local en_sw_mid, en_sw_act, en_sw_rk = resolveGetter("enableFrontlightSwitch", "int")
 
             local min_b = callIntOnce("getMinBrightness", 0)
             local max_b = callIntOnce("getMaxBrightness", 255)
@@ -957,10 +1101,15 @@ local function createAndroidJniController(class_key)
                 end,
                 setBrightness = function(_self, hw_val)
                     if not set_b_mid then error("NoSuchMethod: setBrightness", 0) end
+                    local v = round(hw_val)
                     android.jni:context(vm, function(j)
+                        if v > 0 and en_sw_mid then
+                            local eargs = en_sw_act and { { kind = "obj", value = activity_clazz } } or nil
+                            jniCallA(j, gref, en_sw_mid, en_sw_rk, false, eargs)
+                        end
                         local args = set_b_act
-                            and { { kind = "obj", value = activity_clazz }, { kind = "int", value = round(hw_val) } }
-                            or { { kind = "int", value = round(hw_val) } }
+                            and { { kind = "obj", value = activity_clazz }, { kind = "int", value = v } }
+                            or { { kind = "int", value = v } }
                         local _, e = jniCallA(j, gref, set_b_mid, set_b_rk, false, args)
                         if e then error("JNI exception in setBrightness", 0) end
                     end)
@@ -1115,7 +1264,8 @@ local function resolveDriver(plugin)
         return { mode = "powerd", b_kind = "powerd", powerd = pd, w_kind = pd_w and "powerd" or nil }
     end
 
-    if mode == "onyx_direct" or mode == "onyx_ctm" or mode == "onyx_sdk"
+    if mode == "onyx_ctm" then mode = "onyx_direct" end
+    if mode == "onyx_direct" or mode == "onyx_sdk"
         or mode == "onyx_warmth" or mode == "onyx_adb" or mode == "onyx_color" then
         local ctrl, hint = probeOnyxController(mode)
         if not ctrl then return { mode = mode, hint = hint } end
@@ -1233,7 +1383,12 @@ function OrbitFrontlight.getState(ui, plugin)
             local ok_b, hw = pcall(drv.onyx.getBrightness, drv.onyx)
             if ok_b and type(hw) == "number" then
                 b_pct = ctrlToPct(hw, drv.onyx.min_brightness, drv.onyx.max_brightness)
-                is_on = b_pct > 0
+                if type(drv.onyx.isOn) == "function" then
+                    local ok_on, gate_on = pcall(drv.onyx.isOn, drv.onyx)
+                    is_on = ok_on and gate_on == true
+                else
+                    is_on = b_pct > 0
+                end
             end
         end
     end
@@ -1336,8 +1491,18 @@ function OrbitFrontlight.turnOn(ui, plugin)
         end)
         if not ok then logger.warn("orbitreader: powerd turnOn failed:", err) end
         return ok
-    elseif drv.b_kind == "onyx" then
-        return OrbitFrontlight.setBrightnessPct(ui, plugin, readLastNonzero(ui, plugin))
+    elseif drv.b_kind == "onyx" and drv.onyx then
+        local ok, err = pcall(function()
+            local target = readLastNonzero(ui, plugin)
+            if type(drv.onyx.openGate) == "function" then
+                pcall(drv.onyx.openGate, drv.onyx)
+            end
+            local hw = pctToCtrl(target, drv.onyx.min_brightness, drv.onyx.max_brightness)
+            drv.onyx:setBrightness(hw)
+            broadcastFlChanged()
+        end)
+        if not ok then logger.warn("orbitreader: onyx turnOn failed:", err) end
+        return ok
     end
     return false
 end
@@ -1390,14 +1555,22 @@ function OrbitFrontlight.showDiagnostics(ui, plugin)
     local drv = resolveDriver(plugin)
     if drv.b_kind == "onyx" and drv.onyx then
         local c = drv.onyx
-        table.insert(lines, string.format("onyx_range: b=[%s..%s] w=[%s..%s] mixed=%s",
-            tostring(c.min_brightness), tostring(c.max_brightness),
-            tostring(c.min_warmth), tostring(c.max_warmth), tostring(c.is_ctm_mixed == true)))
-        if c.is_ctm_mixed and c.getMixedState then
-            local ok_m, mb, mw, cold, warm = pcall(c.getMixedState, c)
-            if ok_m then
-                table.insert(lines, string.format("ctm_raw: cold=%s warm=%s -> B=%s%% W=%s%%",
-                    tostring(cold), tostring(warm), tostring(mb), tostring(mw)))
+        table.insert(lines, string.format("onyx_mode: %s | b_type=%s w_type=%s switch_ch=%s",
+            tostring(c.onyx_mode or c.name), tostring(c.b_type), tostring(c.w_type), tostring(c.switch_ch)))
+        local cur_b = type(c.getBrightness) == "function" and select(2, pcall(c.getBrightness, c)) or "?"
+        local cur_w = (c.hasWarmth and c:hasWarmth() and type(c.getWarmth) == "function") and select(2, pcall(c.getWarmth, c)) or "?"
+        table.insert(lines, string.format("onyx_range: b=[%s..%s cur=%s] w=[%s..%s cur=%s]",
+            tostring(c.min_brightness), tostring(c.max_brightness), tostring(cur_b),
+            tostring(c.min_warmth), tostring(c.max_warmth), tostring(cur_w)))
+        if type(c.isOn) == "function" then
+            local ok_o, on_v = pcall(c.isOn, c)
+            table.insert(lines, string.format("isOn: %s", tostring(ok_o and on_v or "err")))
+        end
+        for _, pair in ipairs({ { "b_values", c.b_values }, { "w_values", c.w_values } }) do
+            local arr = pair[2]
+            if type(arr) == "table" and #arr > 0 then
+                table.insert(lines, string.format("%s: len=%d first=%s last=%s",
+                    pair[1], #arr, tostring(arr[1]), tostring(arr[#arr])))
             end
         end
     end
@@ -1407,7 +1580,8 @@ function OrbitFrontlight.showDiagnostics(ui, plugin)
             local android = require("android")
             android.jni:context(android.app.activity.vm, function(jni)
                 local act = android.app.activity.clazz
-                for _i, key in ipairs({ "screen_brightness", "screen_cold_brightness", "screen_warm_brightness" }) do
+                for _i, key in ipairs({ "screen_brightness", "screen_cold_brightness", "screen_warm_brightness",
+                    "screen_ctm_brightness", "screen_ctm_temperature" }) do
                     local v = readSettingsSystemInt(jni, act, key, -999)
                     table.insert(lines, string.format("Settings.System.%s = %s", key, tostring(v)))
                 end
@@ -1416,10 +1590,40 @@ function OrbitFrontlight.showDiagnostics(ui, plugin)
                     local methods = inspectClassMethods(jni, dc_cls, true)
                     local fields = inspectLightTypeFields(jni, dc_cls)
                     local get_lv = findMethodEntry(methods, "getLightValue", 1, true)
+                    local max_lv = findMethodEntry(methods, "getMaxLightValue", 1, true)
                     local get_mid = get_lv and (get_lv.method_id or jni.env[0].GetStaticMethodID(jni.env, dc_cls, "getLightValue", "(I)I")) or nil
+                    local max_mid = max_lv and (max_lv.method_id or jni.env[0].GetStaticMethodID(jni.env, dc_cls, "getMaxLightValue", "(I)I")) or nil
+                    local seen_t = {}
                     for fname, fid in pairs(fields) do
+                        seen_t[fid] = true
                         local lv = get_mid and jniCallA(jni, dc_cls, get_mid, "int", true, { { kind = "int", value = fid } }) or "?"
-                        table.insert(lines, string.format("%s (%d) = %s", fname, fid, tostring(lv)))
+                        local mv = max_mid and jniCallA(jni, dc_cls, max_mid, "int", true, { { kind = "int", value = fid } }) or "?"
+                        table.insert(lines, string.format("%s (%d) = %s / max=%s", fname, fid, tostring(lv), tostring(mv)))
+                    end
+                    for _, std_t in ipairs({
+                        { "FL", LIGHT_TYPE_FL }, { "CTM_WARM", LIGHT_TYPE_CTM_WARM },
+                        { "CTM_COLD", LIGHT_TYPE_CTM_COLD }, { "CTM_ALL", LIGHT_TYPE_CTM_ALL },
+                        { "TEMP", LIGHT_TYPE_TEMP }, { "CTM_BR", LIGHT_TYPE_CTM_BR },
+                    }) do
+                        if not seen_t[std_t[2]] then
+                            local lv = get_mid and jniCallA(jni, dc_cls, get_mid, "int", true, { { kind = "int", value = std_t[2] } }) or "?"
+                            local mv = max_mid and jniCallA(jni, dc_cls, max_mid, "int", true, { { kind = "int", value = std_t[2] } }) or "?"
+                            table.insert(lines, string.format("LIGHT_TYPE_%s (%d) = %s / max=%s", std_t[1], std_t[2], tostring(lv), tostring(mv)))
+                        end
+                    end
+                    local m_names = {}
+                    for mname, list in pairs(methods) do
+                        local low = mname:lower()
+                        if low:find("light", 1, true) or low:find("ctm", 1, true)
+                            or low:find("open", 1, true) or low:find("close", 1, true) then
+                            for _, e in ipairs(list) do
+                                table.insert(m_names, string.format("%s(%s)", mname, table.concat(e.param_types or {}, ",")))
+                            end
+                        end
+                    end
+                    table.sort(m_names)
+                    if #m_names > 0 then
+                        table.insert(lines, "methods: " .. table.concat(m_names, ", "))
                     end
                     deleteGlobalRef(jni, dc_cls)
                 end

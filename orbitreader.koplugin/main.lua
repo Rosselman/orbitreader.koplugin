@@ -85,7 +85,7 @@ local DEFAULTS = {
     sys_menu = true,          -- replace ReaderMenu / TouchMenu with OrbitSysMenu
     frontlight_card = true,   -- replace FrontLightWidget via ui.devicelistener
     client_mode = true,       -- route Home / FileManager requests to BookOrbit
-    frontlight_driver = "auto", -- auto | powerd | onyx_sdk | onyx_warmth | off
+    frontlight_driver = "auto", -- auto | powerd | onyx_direct | onyx_sdk | onyx_warmth | onyx_adb | off
     auto_check_updates = false, -- passive 24h GitHub release check when online
     last_update_check_ts = 0,   -- epoch timestamp of last successful update check
     ui_scale = 1.05,          -- BookOrbit interface size step
@@ -1183,9 +1183,8 @@ function OrbitReader:addToMainMenu(menu_items)
                 sub_item_table = {
                     radio("frontlight_driver", "auto", _("Auto")),
                     radio("frontlight_driver", "powerd", _("KOReader native")),
-                    radio("frontlight_driver", "onyx_direct", _("Boox Direct CTM (mixed)")),
-                    radio("frontlight_driver", "onyx_ctm", _("Boox Onyx CTM (JNI)")),
-                    radio("frontlight_driver", "onyx_sdk", _("Boox Onyx SDK (raw)")),
+                    radio("frontlight_driver", "onyx_direct", _("Boox DeviceController (CTM 7/6)")),
+                    radio("frontlight_driver", "onyx_sdk", _("Boox Onyx SDK (JNI)")),
                     radio("frontlight_driver", "onyx_warmth", _("Boox Onyx Warmth (JNI)")),
                     radio("frontlight_driver", "onyx_color", _("Boox Nova 3 Color (legacy cold-only)")),
                     radio("frontlight_driver", "off", _("Hide frontlight controls")),

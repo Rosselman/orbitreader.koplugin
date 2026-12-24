@@ -425,14 +425,14 @@ local function openSheet(ui, bm, plugin, stock_fn)
         end
         local page_txt = Theme.text(page_lbl, { s = 12, col = p.muted })
         local lead_icon_w = is_hl and 0 or px(20)
-        local ch_max = math.max(px(40), content_w - menu_pill:getSize().w - page_txt:getSize().w - lead_icon_w - px(22))
+        local ch_max = math.max(0, content_w - menu_pill:getSize().w - page_txt:getSize().w - lead_icon_w - px(22))
         if chapter ~= "" then
             table.insert(meta_left_parts, Theme.text(chapter, { s = 12, b = true, col = p.secondary, max_w = ch_max }))
             table.insert(meta_left_parts, HorizontalSpan:new{ width = px(8) })
         end
         table.insert(meta_left_parts, page_txt)
         local meta_left = hgroup(meta_left_parts, "center")
-        local meta_sp = math.max(px(6), content_w - meta_left:getSize().w - menu_pill:getSize().w)
+        local meta_sp = math.max(0, content_w - meta_left:getSize().w - menu_pill:getSize().w)
         local meta_row = hgroup({ meta_left, HorizontalSpan:new{ width = meta_sp }, menu_pill }, "center")
 
         local body_parts = { meta_row }

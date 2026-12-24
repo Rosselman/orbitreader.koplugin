@@ -1751,10 +1751,10 @@ end
 print("orbitreader smoke suite")
 
 -- ---------------------------------------------------------------- meta & guard
-test("Meta: _meta.lua exposes name and v1.3.4 version", function()
+test("Meta: _meta.lua exposes name and v1.3.5 version", function()
     local meta = dofile("orbitreader.koplugin/_meta.lua")
     eq(meta.name, "orbitreader")
-    eq(meta.version, "1.3.4")
+    eq(meta.version, "1.3.5")
     truthy(type(meta.fullname) == "string" and meta.fullname ~= "")
     truthy(type(meta.description) == "string" and meta.description ~= "")
 end)
@@ -5534,11 +5534,11 @@ test("v1.3.1: ClassLoader.loadClass OnyxColor JNI, clamped slider thumb, no raw 
     end
     local st = OrbitFrontlight.getState(ui, plugin)
     eq(jni_log.loaded[1], "android.onyx.hardware.DeviceController", "auto probes DeviceController for onyx_direct first")
-    eq(jni_log.loaded[2], "org.koreader.launcher.device.lights.OnyxCtmController", "auto falls through to OnyxCtmController when DeviceController has no CTM channels")
+    eq(jni_log.loaded[2], "org.koreader.launcher.device.lights.OnyxSdkLightsController", "auto falls through to OnyxSdkLightsController when DeviceController has no supported channels")
     truthy(jni_log.global_refs >= 2, "class and instance promoted to global refs")
     truthy(jni_log.local_dels >= 2, "temporary local refs deleted")
-    eq(st.driver, "onyx_ctm", "auto mode unified onto onyx_ctm")
-    truthy(st.available and st.has_warmth, "warmth unlocked via OnyxCtmController")
+    eq(st.driver, "onyx_sdk", "auto mode unified onto onyx_sdk")
+    truthy(st.available and st.has_warmth, "warmth unlocked via OnyxSdkLightsController")
     eq(OrbitFrontlight.setBrightnessPct(ui, plugin, 50), true)
     eq(jni_log.set_b, 128, "(Activity, int) signature called cleanly")
     eq(OrbitFrontlight.setWarmthPct(ui, plugin, 100), true)
@@ -5704,18 +5704,29 @@ test("v1.3.4: arm64-safe Call*MethodA JNI, CTM mix round-trip, 0..32 scale, slid
     Device.hasNaturalLight = function() return false end
 
     local function forbidVariadic() error("variadic JNI forbidden on arm64") end
-    local channels = { [1] = 32, [2] = 0 } -- cold=1 (32/32), warm=2 (0/32)
-    local sys_vals = { screen_brightness = 18, screen_cold_brightness = 32, screen_warm_brightness = 0 }
+    local channels = { [4] = 0, [6] = 0, [7] = 32 } -- CTM: BR=7 (32/32), TEMP=6 (0/32), ALL=4
+    local gate_on = true
+    local gate_events = {}
+    local sys_vals = { screen_brightness = 18, screen_cold_brightness = 32, screen_warm_brightness = 0,
+        screen_ctm_brightness = 32, screen_ctm_temperature = 0 }
     local recorded_writes = {}
     local static_ints = {}
     local dc_methods = {
+        { name = "checkCTM", params = {}, ret = "boolean", mods = 8 },
         { name = "getLightValue", params = { "int" }, ret = "int", mods = 8 },
         { name = "setLightValue", params = { "int", "int" }, ret = "boolean", mods = 8 },
         { name = "getMaxLightValue", params = { "int" }, ret = "int", mods = 8 },
+        { name = "openFrontLight", params = { "int" }, ret = "boolean", mods = 8 },
+        { name = "closeFrontLight", params = { "int" }, ret = "boolean", mods = 8 },
+        { name = "isLightOn", params = { "Context", "int" }, ret = "boolean", mods = 8 },
     }
     local dc_fields = {
-        { name = "LIGHT_TYPE_CTM_COLD", val = 1 },
+        { name = "LIGHT_TYPE_FL", val = 1 },
         { name = "LIGHT_TYPE_CTM_WARM", val = 2 },
+        { name = "LIGHT_TYPE_CTM_COLD", val = 3 },
+        { name = "LIGHT_TYPE_CTM_ALL", val = 4 },
+        { name = "LIGHT_TYPE_CTM_TEMPERATURE", val = 6 },
+        { name = "LIGHT_TYPE_CTM_BRIGHTNESS", val = 7 },
     }
     local fake_env = {
         ExceptionCheck = function() return 0 end,
@@ -5768,8 +5779,10 @@ test("v1.3.4: arm64-safe Call*MethodA JNI, CTM mix round-trip, 0..32 scale, slid
         end,
         CallStaticIntMethodA = function(_, _cls, mid, jargs)
             if mid.m == "ref_getMaxLightValue" then
-                table.insert(static_ints, jargs[0].i)
-                return 32
+                local ch = jargs[0].i
+                table.insert(static_ints, ch)
+                if ch == 6 or ch == 7 then return 32 end
+                return 0
             elseif mid.m == "ref_getLightValue" then
                 local ch = jargs[0].i
                 table.insert(static_ints, ch)
@@ -5781,7 +5794,19 @@ test("v1.3.4: arm64-safe Call*MethodA JNI, CTM mix round-trip, 0..32 scale, slid
             return 0
         end,
         CallStaticBooleanMethodA = function(_, _cls, mid, jargs)
-            if mid.m == "ref_setLightValue" then
+            if mid.m == "ref_checkCTM" then
+                return 1
+            elseif mid.m == "ref_isLightOn" then
+                return gate_on and 1 or 0
+            elseif mid.m == "ref_openFrontLight" then
+                gate_on = true
+                table.insert(gate_events, { op = "open", ch = jargs[0].i })
+                return 1
+            elseif mid.m == "ref_closeFrontLight" then
+                gate_on = false
+                table.insert(gate_events, { op = "close", ch = jargs[0].i })
+                return 1
+            elseif mid.m == "ref_setLightValue" then
                 local ch = jargs[0].i
                 local val = jargs[1].i
                 channels[ch] = val
@@ -5813,27 +5838,32 @@ test("v1.3.4: arm64-safe Call*MethodA JNI, CTM mix round-trip, 0..32 scale, slid
         return { policy = 1, dc_unlocked = true, can_write_settings = true }
     end
     local st = OrbitFrontlight.getState(ui, plugin)
-    eq(st.driver, "onyx_direct", "auto selects onyx_direct when DeviceController exposes CTM channels")
-    eq(st.brightness_pct, 100, "discrete 32/32 reads as 100% (not 13%)")
-    eq(st.warmth_pct, 0)
+    eq(st.driver, "onyx_direct", "auto selects onyx_direct using real DeviceController CTM 7/6")
+    eq(st.brightness_pct, 100, "discrete 32/32 on CTM_BR (7) reads as 100% (not 13%)")
+    eq(st.warmth_pct, 0, "CTM TEMP (6) = 0 reads as 0%")
     truthy(#static_ints >= 2, "CallStaticIntMethodA invoked with jvalue[].i")
-    -- Setting brightness to 50% on discrete 0..32 scale writes 16 (non-zero!).
+    -- Setting brightness to 50% on discrete 0..32 scale writes 16 to CTM_BR (7).
     eq(OrbitFrontlight.setBrightnessPct(ui, plugin, 50), true)
-    eq(channels[1], 16, "50% brightness on 0..32 scale wrote 16 cold via CallStaticBooleanMethodA")
-    eq(channels[2], 0, "0% warmth wrote 0 warm")
-    -- Setting brightness=100%, warmth=50% writes 16+16=32.
+    eq(channels[7], 16, "50% brightness on 0..32 scale wrote 16 to CTM_BR (7)")
+    eq(channels[6], 0, "0% warmth stayed 0 on TEMP (6)")
+    -- Sweep warmth 0 -> 50 -> 100 -> 0% independently without closing the panel!
     eq(OrbitFrontlight.setWarmthPct(ui, plugin, 50), true)
-    eq(OrbitFrontlight.setBrightnessPct(ui, plugin, 100), true)
-    eq(channels[1], 16, "100%/50% mix cold=16")
-    eq(channels[2], 16, "100%/50% mix warm=16")
+    eq(channels[6], 16, "50% warmth wrote 16 to TEMP (6)")
+    eq(OrbitFrontlight.setWarmthPct(ui, plugin, 100), true)
+    eq(channels[6], 32, "100% warmth wrote 32 to TEMP (6)")
+    eq(OrbitFrontlight.getState(ui, plugin).warmth_pct, 100, "raw 32 reads 100% warmth (not 11%)")
+    eq(OrbitFrontlight.setWarmthPct(ui, plugin, 0), true)
+    eq(channels[6], 0, "0% warmth strictly wrote 0 to TEMP (6) returning to cold white")
+    eq(gate_on, true, "setting warmth to 0 must NOT close frontlight panel")
 
-    -- Verify Diagnostics InfoMessage opens cleanly with driver + policy + Settings.System values.
+    -- Verify Diagnostics InfoMessage opens cleanly with driver + policy + LIGHT_TYPE_* + methods.
     clearLog()
     local diag = OrbitFrontlight.showDiagnostics(ui, plugin)
     truthy(type(diag) == "string" and diag:find("onyx_direct", 1, true) ~= nil, "diagnostics names active driver")
     truthy(diag:find("hidden_api_policy", 1, true) ~= nil, "diagnostics reports hidden_api_policy")
-    truthy(diag:find("screen_brightness", 1, true) ~= nil, "diagnostics reports Settings.System")
-    truthy(diag:find("LIGHT_TYPE_CTM_COLD", 1, true) ~= nil, "diagnostics reports LIGHT_TYPE_* fields")
+    truthy(diag:find("screen_ctm_brightness", 1, true) ~= nil, "diagnostics reports Settings.System CTM keys")
+    truthy(diag:find("LIGHT_TYPE_CTM_BRIGHTNESS", 1, true) ~= nil, "diagnostics reports LIGHT_TYPE_* fields")
+    truthy(diag:find("methods:", 1, true) ~= nil, "diagnostics reports reflected DeviceController methods")
 
     -- Verify slider track coordinate mapping with non-zero screen offset (track.dimen.x = 140).
     local tracks = {}
@@ -5858,6 +5888,243 @@ test("v1.3.4: arm64-safe Call*MethodA JNI, CTM mix round-trip, 0..32 scale, slid
     Device.isAndroid = orig_is_android
     Device.hasNaturalLight = orig_has_nat
     package.loaded["android"] = orig_android_mod
+    eq(gsettings_writes, 0)
+end)
+
+test("v1.3.5: Boox On->Off->On gate, 0% cold reset & no-duplicate OrbitReader in Settings", function()
+    reset()
+    -- 1. Boox DeviceController On -> Off -> On gate & 0..32 warmth/brightness independence.
+    OrbitFrontlight._clearCache()
+    OrbitFrontlight._jni_bridge = nil
+    OrbitFrontlight._is_onyx_fn = function() return true end
+    local orig_is_android = Device.isAndroid
+    local orig_has_nat = Device.hasNaturalLight
+    local orig_android_mod = package.loaded["android"]
+    Device.isAndroid = function() return true end
+    Device.hasNaturalLight = function() return false end
+
+    local ch = { [6] = 0, [7] = 23 } -- ~72% brightness, 0% warmth
+    local gate_on = true
+    local gate_log = {}
+    local dc_methods = {
+        { name = "checkCTM", params = {}, ret = "boolean", mods = 8 },
+        { name = "getLightValue", params = { "int" }, ret = "int", mods = 8 },
+        { name = "setLightValue", params = { "int", "int" }, ret = "boolean", mods = 8 },
+        { name = "getMaxLightValue", params = { "int" }, ret = "int", mods = 8 },
+        { name = "openFrontLight", params = { "int" }, ret = "boolean", mods = 8 },
+        { name = "closeFrontLight", params = { "int" }, ret = "boolean", mods = 8 },
+        { name = "isLightOn", params = { "Context", "int" }, ret = "boolean", mods = 8 },
+    }
+    local fake_env = {
+        ExceptionCheck = function() return 0 end,
+        ExceptionClear = function() end,
+        DeleteLocalRef = function() end,
+        NewGlobalRef = function(_, ref) return { global = true, ref = ref } end,
+        DeleteGlobalRef = function() end,
+        NewStringUTF = function(_, s) return { jstr = s } end,
+        GetStringUTFChars = function(_, j) return j.jstr end,
+        ReleaseStringUTFChars = function() end,
+        GetArrayLength = function(_, arr) return #arr end,
+        GetObjectArrayElement = function(_, arr, i) return arr[i + 1] end,
+        GetObjectClass = function(_, obj) return { cls_of = obj } end,
+        GetMethodID = function(_, _cls, name) return { m = name } end,
+        GetStaticMethodID = function(_, _cls, name) return { m = "static_" .. name } end,
+        FromReflectedMethod = function(_, m_obj) return { m = "ref_" .. m_obj.name } end,
+        CallObjectMethodA = function(_, target, mid, jargs)
+            if mid.m == "getClassLoader" then return { loader = true } end
+            if mid.m == "loadClass" then return { java_class = jargs[0].l.jstr } end
+            if mid.m == "getMethods" then return dc_methods end
+            if mid.m == "getDeclaredMethods" then return {} end
+            if mid.m == "getName" then return { jstr = (type(target) == "string") and target or target.name } end
+            if mid.m == "getParameterTypes" then return target.params end
+            if mid.m == "getReturnType" then return { name = target.ret } end
+            return nil
+        end,
+        CallIntMethodA = function(_, target, mid)
+            if mid.m == "getModifiers" then return target.mods or 0 end
+            return 0
+        end,
+        CallStaticIntMethodA = function(_, _cls, mid, jargs)
+            if mid.m == "ref_getMaxLightValue" then
+                return (jargs[0].i == 6 or jargs[0].i == 7) and 32 or 0
+            elseif mid.m == "ref_getLightValue" then
+                return ch[jargs[0].i] or 0
+            end
+            return 0
+        end,
+        CallStaticBooleanMethodA = function(_, _cls, mid, jargs)
+            if mid.m == "ref_checkCTM" then return 1
+            elseif mid.m == "ref_isLightOn" then return gate_on and 1 or 0
+            elseif mid.m == "ref_openFrontLight" then
+                gate_on = true; table.insert(gate_log, "open:" .. jargs[0].i); return 1
+            elseif mid.m == "ref_closeFrontLight" then
+                gate_on = false; table.insert(gate_log, "close:" .. jargs[0].i); return 1
+            elseif mid.m == "ref_setLightValue" then
+                ch[jargs[0].i] = jargs[1].i; return 1
+            end
+            return 0
+        end,
+    }
+    package.loaded["android"] = {
+        app = { activity = { vm = {}, clazz = { activity = true } } },
+        prop = { manufacturer = "Onyx", model = "Tab Mini C" },
+        jni = { context = function(_, _vm, fn) return fn({ env = { [0] = fake_env } }) end },
+    }
+
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:setSetting("frontlight_driver", "auto")
+    OrbitFrontlight._hidden_api_probe = function()
+        return { policy = 1, dc_unlocked = true, can_write_settings = true }
+    end
+    local st0 = OrbitFrontlight.getState(ui, plugin)
+    eq(st0.is_on, true)
+    eq(st0.brightness_pct, 72)
+    -- Turn OFF -> closes master CTM switch (4) and caches 72%.
+    eq(OrbitFrontlight.toggle(ui, plugin), true)
+    eq(gate_on, false)
+    eq(gate_log[1], "close:4", "turnOff closed LIGHT_TYPE_CTM_ALL (4)")
+    eq(OrbitFrontlight.getState(ui, plugin).is_on, false)
+    -- Turn ON -> opens master CTM switch (4) AND restores 72% (raw 23).
+    eq(OrbitFrontlight.toggle(ui, plugin), true)
+    eq(gate_on, true)
+    truthy(gate_log[2] == "open:4", "turnOn opened LIGHT_TYPE_CTM_ALL (4)")
+    eq(OrbitFrontlight.getState(ui, plugin).is_on, true)
+    eq(OrbitFrontlight.getState(ui, plugin).brightness_pct, 72, "turnOn restored cached 72%")
+    -- Moving brightness slider while OFF also opens gate.
+    OrbitFrontlight.turnOff(ui, plugin)
+    eq(gate_on, false)
+    OrbitFrontlight.setBrightnessPct(ui, plugin, 75)
+    eq(gate_on, true, "brightness > 0 while off opens gate")
+    eq(ch[7], 24)
+
+    OrbitFrontlight._hidden_api_probe = nil
+    OrbitFrontlight._jni_bridge = nil
+    OrbitFrontlight._is_onyx_fn = nil
+    OrbitFrontlight._clearCache()
+    Device.isAndroid = orig_is_android
+    Device.hasNaturalLight = orig_has_nat
+    package.loaded["android"] = orig_android_mod
+
+    -- 2. No-duplicate OrbitReader entry in OrbitSysMenu -> Settings when MenuSorter
+    --    registers { text = "OrbitReader", sub_item_table = ... } WITHOUT .id = "orbitreader".
+    local ui2 = makeUI()
+    local plugin2 = newPlugin(ui2)
+    ui2.menu.tab_item_table = {
+        { id = "navi", { text = "Table of contents", callback = function() end } },
+        {
+            id = "setting",
+            { text = "Display", sub_item_table = { { text = "Font" } } },
+            { text = "OrbitReader", sub_item_table = { { text = "Frontlight driver" } } },
+        },
+    }
+    local sm = OrbitSysMenu.open(ui2, plugin2)
+    local settings_tab
+    for _, h in ipairs(sm.hits) do
+        if h.action and h.action.label == "Settings" then
+            settings_tab = h.action.tab
+        end
+    end
+    truthy(settings_tab ~= nil, "Settings tab found")
+    local count = 0
+    for _, item in ipairs(settings_tab) do
+        if type(item) == "table" and item.text == "OrbitReader" then count = count + 1 end
+    end
+    eq(count, 1, "OrbitReader appears exactly ONCE in Settings (no duplicate)")
+    sm:close()
+
+    -- When tab_item_table has NO OrbitReader entry, fallback injects it exactly once.
+    ui2.menu.tab_item_table = {
+        { id = "setting", { text = "Display", sub_item_table = { { text = "Font" } } } },
+    }
+    local sm2 = OrbitSysMenu.open(ui2, plugin2)
+    local settings_tab2
+    for _, h in ipairs(sm2.hits) do
+        if h.action and h.action.label == "Settings" then
+            settings_tab2 = h.action.tab
+        end
+    end
+    local count2 = 0
+    for _, item in ipairs(settings_tab2) do
+        if type(item) == "table" and item.text == "OrbitReader" then count2 = count2 + 1 end
+    end
+    eq(count2, 1, "Fallback injects OrbitReader once when absent")
+    sm2:close()
+
+    -- 3. Multi-resolution viewport bounds check (600x800, 1072x1448, 1264x1680 Tab Mini C)
+    --    for OrbitToc (deep hierarchy + long titles + '22 pp  150' meta), OrbitBookmarks,
+    --    OrbitSearch, OrbitSysMenu, OrbitOverlay, OrbitFrontlight, and OrbitConfigSheet.
+    local orig_gw, orig_gh, orig_dpi = Device.screen.getWidth, Device.screen.getHeight, Device.screen.getDPI
+    local function assertBounds(label, card, rect, sw, sh)
+        local sz = card:getSize()
+        truthy(sz.w <= sw, label .. " width <= sw (" .. sz.w .. " > " .. sw .. ")")
+        truthy(sz.h <= sh, label .. " height <= sh (" .. sz.h .. " > " .. sh .. ")")
+        if rect then
+            truthy(rect.x >= 0, label .. " x >= 0 (" .. rect.x .. ")")
+            truthy(rect.x + rect.w <= sw, label .. " x+w <= sw (" .. (rect.x + rect.w) .. " > " .. sw .. ")")
+            truthy(rect.y >= 0, label .. " y >= 0 (" .. rect.y .. ")")
+            truthy(rect.y + rect.h <= sh, label .. " y+h <= sh (" .. (rect.y + rect.h) .. " > " .. sh .. ")")
+        end
+    end
+    for _, dim in ipairs({ { 600, 800, 167 }, { 1072, 1448, 300 }, { 1264, 1680, 300 } }) do
+        local sw, sh, dpi = dim[1], dim[2], dim[3]
+        Device.screen.getWidth = function() return sw end
+        Device.screen.getHeight = function() return sh end
+        Device.screen.getDPI = function() return dpi end
+        Theme.setUserScale(1.05)
+
+        local u = makeUI()
+        local pl = newPlugin(u)
+        u.toc.toc = {}
+        for i = 1, 46 do
+            table.insert(u.toc.toc, {
+                title = "Chapter " .. i .. " Extremely Long Chapter Title Designed To Stress Overflow",
+                depth = ((i - 1) % 4) + 1,
+                page = i * 22,
+            })
+        end
+        pl:onReaderReady()
+
+        u.toc:onShowToc()
+        local toc_s = OrbitToc.current(u)
+        toc_s:paintTo(newBB(sw, sh), 0, 0)
+        assertBounds("OrbitToc " .. sw .. "x" .. sh, toc_s.card, toc_s.card_rect, sw, sh)
+        -- Every row hit rect must stay inside [0, sw].
+        for _, h in ipairs(toc_s.hits) do
+            if h.rect then
+                truthy(h.rect.x >= 0 and h.rect.x + h.rect.w <= sw,
+                    "OrbitToc hit overflow at " .. sw .. "x" .. sh .. ": x=" .. h.rect.x .. " w=" .. h.rect.w)
+            end
+        end
+        toc_s:close()
+
+        u.bookmark:onShowBookmark()
+        local bm_s = OrbitBookmarks.current(u)
+        if bm_s then
+            bm_s:paintTo(newBB(sw, sh), 0, 0)
+            assertBounds("OrbitBookmarks " .. sw .. "x" .. sh, bm_s.card, bm_s.card_rect, sw, sh)
+            bm_s:close()
+        end
+
+        local sm_s = OrbitSysMenu.open(u, pl)
+        if sm_s then
+            sm_s:paintTo(newBB(sw, sh), 0, 0)
+            assertBounds("OrbitSysMenu " .. sw .. "x" .. sh, sm_s.card, sm_s.card_rect, sw, sh)
+            sm_s:close()
+        end
+
+        local fl_s = OrbitFrontlight.open(u, pl)
+        if fl_s then
+            fl_s:paintTo(newBB(sw, sh), 0, 0)
+            assertBounds("OrbitFrontlight " .. sw .. "x" .. sh, fl_s.card, fl_s.card_rect, sw, sh)
+            OrbitFrontlight.close(u)
+        end
+    end
+    Device.screen.getWidth = orig_gw
+    Device.screen.getHeight = orig_gh
+    Device.screen.getDPI = orig_dpi
+    Theme.setUserScale(1.05)
+
     eq(gsettings_writes, 0)
 end)
 

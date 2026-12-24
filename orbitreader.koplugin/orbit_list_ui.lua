@@ -249,7 +249,7 @@ function OrbitList.buildHeader(o)
         badge_w = badge_widget:getSize().w + gap
     end
 
-    local title_w_max = math.max(px(40), inner_w - right_w - badge_w - gap)
+    local title_w_max = math.max(0, inner_w - right_w - badge_w - gap)
     local title_widget = o.title_widget or Theme.text(o.title or "", {
         s = 18, b = true, col = p.fg, max_w = title_w_max,
     })
@@ -260,7 +260,7 @@ function OrbitList.buildHeader(o)
         table.insert(left_items, badge_widget)
     end
     local left_grp = hgroup(left_items, "center")
-    local spacer = math.max(gap, inner_w - left_grp:getSize().w - right_w)
+    local spacer = math.max(0, inner_w - left_grp:getSize().w - right_w)
     local row = { left_grp, HorizontalSpan:new{ width = spacer } }
     for _i, w in ipairs(right_items) do
         table.insert(row, w)
@@ -293,18 +293,24 @@ function OrbitList.buildPager(page_idx, page_count, inner_w, palette, hits)
     local label = Theme.text(string.format(_("Page %d / %d"), page_idx, page_count), {
         s = 13, b = true, col = p.muted,
     })
-    local center_w = prev:getSize().w + label:getSize().w + nxt:getSize().w + px(32)
+    local pager_gap = px(16)
+    local center_w = prev:getSize().w + label:getSize().w + nxt:getSize().w + 2 * pager_gap
+    if center_w > inner_w then
+        pager_gap = math.max(px(4), math.floor((inner_w - prev:getSize().w - label:getSize().w - nxt:getSize().w) / 2))
+        center_w = prev:getSize().w + label:getSize().w + nxt:getSize().w + 2 * pager_gap
+    end
     local side = math.max(0, math.floor((inner_w - center_w) / 2))
     local grp = hgroup({
         HorizontalSpan:new{ width = side },
         prev,
-        HorizontalSpan:new{ width = px(16) },
+        HorizontalSpan:new{ width = pager_gap },
         label,
-        HorizontalSpan:new{ width = px(16) },
+        HorizontalSpan:new{ width = pager_gap },
         nxt,
     }, "center")
     return CenterContainer:new{
         dimen = Geom:new{ w = inner_w, h = px(44) },
+        ignore_if_over = "width",
         grp,
     }
 end
@@ -312,7 +318,7 @@ end
 function OrbitList.buildEmpty(text, action_pill, inner_w, palette)
     local p = palette or Theme.palette()
     local parts = {
-        Theme.text(text or _("No items"), { s = 14, col = p.muted, max_w = inner_w - px(24) }),
+        Theme.text(text or _("No items"), { s = 14, col = p.muted, max_w = math.max(0, inner_w - px(24)) }),
     }
     if action_pill then
         table.insert(parts, VerticalSpan:new{ width = px(12) })
@@ -320,6 +326,7 @@ function OrbitList.buildEmpty(text, action_pill, inner_w, palette)
     end
     return CenterContainer:new{
         dimen = Geom:new{ w = inner_w, h = px(120) },
+        ignore_if_over = "width",
         vgroup(parts, "center"),
     }
 end
@@ -387,8 +394,8 @@ function Sheet:computeLayout()
     local wide = Theme.metrics().LW >= 700
     local card_w, sx, edge_gap, top_only, bottom_only
     if wide then
-        card_w = math.min(px(560), sw - 2 * m)
-        sx = math.floor((sw - card_w) / 2)
+        card_w = math.min(px(560), math.max(px(200), sw - 2 * m), sw)
+        sx = math.max(0, math.floor((sw - card_w) / 2))
         edge_gap = px(24)
         top_only = false
         bottom_only = false
@@ -397,7 +404,7 @@ function Sheet:computeLayout()
         top_only = not is_top
         bottom_only = is_top
     end
-    local inner = card_w - 2 * (pad + border)
+    local inner = math.max(px(40), card_w - 2 * (pad + border))
     local max_h = math.floor(sh * 0.85)
     return {
         sw = sw, sh = sh, card_w = card_w, sx = sx, edge_gap = edge_gap,
@@ -544,9 +551,14 @@ function Sheet:_mountCard(lay, content)
     }
     local ch = self.card:getSize().h
     if ch > lay.max_h then ch = lay.max_h end
+    if ch > lay.sh then ch = lay.sh end
     self.card.height = ch
+    local clamped_w = math.min(lay.card_w, lay.sw)
+    self.card.width = clamped_w
+    local sx = math.max(0, math.min(lay.sx, lay.sw - clamped_w))
     local sy = lay.is_top and lay.edge_gap or (lay.sh - ch - lay.edge_gap)
-    self.card_rect = Geom:new{ x = lay.sx, y = sy, w = lay.card_w, h = ch }
+    sy = math.max(0, math.min(sy, lay.sh - ch))
+    self.card_rect = Geom:new{ x = sx, y = sy, w = clamped_w, h = ch }
 end
 
 function Sheet:paintTo(bb, x, y)

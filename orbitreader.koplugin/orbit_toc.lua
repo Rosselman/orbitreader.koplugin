@@ -257,8 +257,34 @@ local function openSheet(ui, toc, plugin, st, stock_fn)
         build_row_fn = function(_s, i, inner, hits)
             local e = visible[i]
             local is_active = active_raw ~= nil and e.raw_idx == active_raw
+            local row_pad_h = px(4)
+            local row_inner_w = math.max(px(24), inner - 2 * row_pad_h)
+            local gap = px(8)
             local indent = px(16) * (math.min(e.depth, 4) - 1)
             local chevron_slot_w = px(32)
+            local dot_w = is_active and (px(6) + px(8)) or 0
+            local slot_w = (e.has_children or max_depth > 1) and chevron_slot_w or 0
+
+            local function buildMeta(with_len)
+                local parts = {}
+                if with_len and e.length and e.length > 0 then
+                    table.insert(parts, Theme.text(string.format("%d pp", e.length), { s = 11, col = p.muted }))
+                    table.insert(parts, HorizontalSpan:new{ width = px(8) })
+                end
+                table.insert(parts, Theme.text(e.page_label, {
+                    s = 12, b = is_active, col = is_active and p.fg or p.muted,
+                }))
+                return hgroup(parts, "center")
+            end
+
+            local meta = buildMeta(true)
+            local meta_w = meta:getSize().w
+            if indent + slot_w + dot_w + meta_w + gap + px(40) > row_inner_w and e.length and e.length > 0 then
+                meta = buildMeta(false)
+                meta_w = meta:getSize().w
+            end
+            local max_indent = math.max(0, row_inner_w - slot_w - dot_w - meta_w - gap - px(40))
+            if indent > max_indent then indent = max_indent end
 
             local left_parts = {}
             if indent > 0 then
@@ -272,29 +298,17 @@ local function openSheet(ui, toc, plugin, st, stock_fn)
                     action = { kind = "toggle_branch", raw_idx = e.raw_idx },
                 }
                 table.insert(left_parts, chev)
-            else
-                table.insert(left_parts, HorizontalSpan:new{ width = (max_depth > 1) and chevron_slot_w or 0 })
+            elseif max_depth > 1 then
+                table.insert(left_parts, HorizontalSpan:new{ width = chevron_slot_w })
             end
 
-            local dot_w = is_active and px(14) or 0
             if is_active then
                 table.insert(left_parts, Theme.rect(px(6), px(6), p.accent, px(3)))
                 table.insert(left_parts, HorizontalSpan:new{ width = px(8) })
             end
 
-            local meta_parts = {}
-            if e.length and e.length > 0 then
-                table.insert(meta_parts, Theme.text(string.format("%d pp", e.length), { s = 11, col = p.muted }))
-                table.insert(meta_parts, HorizontalSpan:new{ width = px(8) })
-            end
-            table.insert(meta_parts, Theme.text(e.page_label, {
-                s = 12, b = is_active, col = is_active and p.fg or p.muted,
-            }))
-            local meta = hgroup(meta_parts, "center")
-            local meta_w = meta:getSize().w
-
-            local lead_w = indent + ((e.has_children or max_depth > 1) and chevron_slot_w or 0) + dot_w
-            local title_max = math.max(px(60), inner - lead_w - meta_w - px(16))
+            local lead_w = indent + slot_w + dot_w
+            local title_max = math.max(0, row_inner_w - lead_w - meta_w - gap)
             local title_txt = Theme.text(e.title, {
                 s = (e.depth == 1) and 14 or 13,
                 b = is_active or (e.depth == 1 and e.has_children),
@@ -303,12 +317,12 @@ local function openSheet(ui, toc, plugin, st, stock_fn)
             })
             table.insert(left_parts, title_txt)
             local left_grp = hgroup(left_parts, "center")
-            local spacer = math.max(px(8), inner - left_grp:getSize().w - meta_w)
+            local spacer = math.max(0, row_inner_w - left_grp:getSize().w - meta_w)
             local row_box = Theme.RoundedBox:new{
                 width = inner, height = row_h,
                 radius = px(8),
                 bg = is_active and p.accent_wash or nil,
-                padding_h = px(4), padding_v = 0,
+                padding_h = row_pad_h, padding_v = 0,
                 align = "left", valign = "center",
                 hgroup({ left_grp, HorizontalSpan:new{ width = spacer }, meta }, "center"),
             }

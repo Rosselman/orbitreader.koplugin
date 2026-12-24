@@ -107,12 +107,70 @@ local function itemText(item)
     return t
 end
 
+local function normalizedLabel(item)
+    if type(item) ~= "table" then return "" end
+    local raw = nil
+    if type(item.text) == "string" and item.text ~= "" then
+        raw = item.text
+    elseif type(item.text_func) == "function" then
+        local v, ok = callFn(item.text_func)
+        if ok and v ~= nil then raw = tostring(v) end
+    end
+    if not raw then return "" end
+    return (raw:gsub("^%s+", ""):gsub("%s+$", ""):lower())
+end
+
+local function isOrbitReaderNode(node)
+    if type(node) ~= "table" then return false end
+    if node.id == "orbitreader" then return true end
+    if normalizedLabel(node) == "orbitreader" then return true end
+    local sub = type(node.sub_item_table) == "table" and node.sub_item_table or nil
+    if sub then
+        for _i, child in ipairs(sub) do
+            if type(child) == "table" then
+                local lbl = normalizedLabel(child)
+                if lbl == "frontlight driver" or lbl:find("check for updates", 1, true) == 1 then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function hasOrbitReaderEntry(tbl, depth, seen)
+    if type(tbl) ~= "table" or (depth or 0) > 8 then return false end
+    seen = seen or {}
+    if seen[tbl] then return false end
+    seen[tbl] = true
+    for _k, node in pairs(tbl) do
+        if type(node) == "table" then
+            if isOrbitReaderNode(node) then return true end
+            if type(node.sub_item_table) == "table" and hasOrbitReaderEntry(node.sub_item_table, (depth or 0) + 1, seen) then
+                return true
+            end
+            if hasOrbitReaderEntry(node, (depth or 0) + 1, seen) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 local function filterItems(raw)
     local out = {}
+    local seen_orbit = false
     if type(raw) ~= "table" then return out end
     for _i, item in ipairs(raw) do
         if type(item) == "table" and item.text ~= "KOMenu:separator" then
-            table.insert(out, item)
+            if isOrbitReaderNode(item) then
+                if not seen_orbit then
+                    seen_orbit = true
+                    table.insert(out, item)
+                end
+            else
+                table.insert(out, item)
+            end
         end
     end
     return out
@@ -533,7 +591,7 @@ end
 function SysMenu:_systemRootRows()
     local plugin = self.plugin
     local rows = {}
-    local orbit_found = findMenuItem(self.tab_item_table, "orbitreader", "OrbitReader") ~= nil
+    local orbit_found = hasOrbitReaderEntry(self.tab_item_table)
     local fallback_orbit = nil
     if not orbit_found and plugin and type(plugin.addToMainMenu) == "function" then
         local tmp = {}
