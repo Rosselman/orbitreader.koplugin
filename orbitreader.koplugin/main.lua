@@ -85,6 +85,7 @@ local DEFAULTS = {
     sys_menu = true,          -- replace ReaderMenu / TouchMenu with OrbitSysMenu
     frontlight_card = true,   -- replace FrontLightWidget via ui.devicelistener
     client_mode = true,       -- route Home / FileManager requests to BookOrbit
+    frontlight_driver = "auto", -- auto | powerd | onyx_sdk | onyx_warmth | off
     auto_check_updates = false, -- passive 24h GitHub release check when online
     last_update_check_ts = 0,   -- epoch timestamp of last successful update check
     ui_scale = 1.05,          -- BookOrbit interface size step
@@ -1175,8 +1176,18 @@ function OrbitReader:addToMainMenu(menu_items)
                 _("Replaces KOReader's search results list and floating match steppers with BookOrbit-style surfaces while reusing KOReader's search engine and input dialog. Turn off to restore stock search UI."),
                 function() return plugin.ui.search ~= nil and loadModule("orbit_search") ~= nil end),
             toggle("frontlight_card", _("Frontlight & warmth card"),
-                _("Replaces KOReader's frontlight dialog with a BookOrbit-style card with presets and Android-safe warmth stepping. Keep Stock… for native device dialogs."),
-                function() return plugin.ui.devicelistener ~= nil and Device:hasFrontlight() and loadModule("orbit_frontlight") ~= nil end),
+                _("Replaces KOReader's frontlight dialog with a BookOrbit-style card with interactive brightness and warmth sliders."),
+                function() return plugin.ui.devicelistener ~= nil and loadModule("orbit_frontlight") ~= nil end),
+            {
+                text = _("Frontlight driver"),
+                sub_item_table = {
+                    radio("frontlight_driver", "auto", _("Auto")),
+                    radio("frontlight_driver", "powerd", _("KOReader native")),
+                    radio("frontlight_driver", "onyx_sdk", _("Boox Onyx SDK (JNI)")),
+                    radio("frontlight_driver", "onyx_warmth", _("Boox Onyx Warmth (JNI)")),
+                    radio("frontlight_driver", "off", _("Hide frontlight controls")),
+                },
+            },
             toggle("sys_menu", _("System & reader menu sheet"),
                 _("Replaces KOReader's top menu with a 3-tab BookOrbit sheet (Book · Device · System). Turn off to restore the stock menu."),
                 function() return plugin.ui.menu ~= nil and loadModule("orbit_sysmenu") ~= nil end),
@@ -1232,8 +1243,9 @@ function OrbitReader:onSettingChanged(key)
             if SysMenu and SysMenu.close then pcall(SysMenu.close, self.ui) end
         end
         self:applyMenuHook()
-    elseif key == "frontlight_card" then
+    elseif key == "frontlight_card" or key == "frontlight_driver" then
         self:applyFrontlightHook()
+        if self.overlay then pcall(self.overlay.refresh, self.overlay) end
     elseif key == "client_mode" then
         self:applyStatusHook()
     elseif key == "custom_footer" or key == "footer_item_icons" or key == "footer_position"

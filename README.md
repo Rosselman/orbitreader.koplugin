@@ -4,9 +4,9 @@ Cohesive BookOrbit-inspired monochrome E Ink UI chrome (with color E Ink accent 
 
 ## Features
 
-- **Top Quick-Settings & Frontlight Drawer (`orbit_frontlight.lua`, `orbit_overlay.lua`):** Rounded floating reading cards with brightness/warmth pill steppers and presets (`AndroidPowerD`-safe warmth stepping), quick toggles (Frontlight, Wi-Fi, Night Mode, Bookmark, Search), E Ink-safe chapter-tick progress scrubber with **`↩ Return to p. N`** jump-back, and 1-tap **`← BookOrbit`** / **`This book`** pills when BookOrbit is installed.
+- **Top Quick-Settings & Frontlight Drawer (`orbit_frontlight.lua`, `orbit_overlay.lua`):** Two-card floating reading HUD with 1-tap **`← BookOrbit`**, **`This book`**, and **`⟳ Sync`** pills, quick toggles (Frontlight — short tap opens interactive top card, long-press toggles On/Off; Wi-Fi; Night Mode; Bookmark; Search), E Ink-safe chapter-tick progress scrubber with **`↩ Return to p. N`** jump-back, and BookOrbit **Brightness** & **Warmth** bordered pill sliders (`±5%` steppers, long-press `0%`/`100%`, tap/drag-release track) backed by native `PowerD` or an optional Onyx Android JNI controller bridge (`frontlight_driver`: `auto`, `powerd`, `onyx_sdk`, `onyx_warmth`, `off`).
 - **Bottom Reader Sheet & Grouped Lists (`orbit_list_ui.lua`, `orbit_configsheet.lua`, `orbit_toc.lua`, `orbit_bookmarks.lua`, `orbit_search.lua`):** Rounded card lists, segmented tab capsule bars, pill toggles, debounced steppers, collapsible Table of Contents, filterable Bookmarks & Highlights browser (preserving BookOrbit two-way sync), and full-text search sheet + match stepper.
-- **System & Document Menu (`orbit_sysmenu.lua`):** Top-hung `Book · Device · System` segmented switcher with `0.62` lightened backdrop scrim, grouped `12 dp` hairline cards, pill breadcrumbs, header search and device status cluster, and full dynamic KOReader `tab_item_table` parity (with non-modal child z-order and duplicate-tap guards).
+- **System & Document Menu (`orbit_sysmenu.lua`):** Top-hung deduplicated `Device · System` menu (showing a `Book` tab only when deeper non-HUD book utilities exist; opens on `Device` by default) with inline **Brightness** & **Warmth** sliders, `0.62` lightened backdrop scrim, grouped `12 dp` hairline cards, pill breadcrumbs, device status cluster, and full dynamic KOReader `tab_item_table` parity (with non-modal child z-order and duplicate-tap guards). No legacy stock KOReader menu shortcut buttons remain in the main reader surfaces.
 - **BookOrbit Reader Status Bar (`orbit_footer.lua`):**
   - Pure-`Blitbuffer` DPI-scaled `Theme.StatusIcon` mini-icons (chapter progress `→|`, book pages left, hourglass time left, stopwatch chapter time left, sun frontlight, warm crescent, Wi-Fi signal, RAM chip, bookmark ribbon) with zero external asset dependencies.
   - Proportional horizontal `Theme.BatteryIcon` + regular muted `%` and **bold** clock cluster (no middle dots or emoji prefixes, automatic adjacency spacing between battery and clock).
@@ -34,6 +34,14 @@ When using **`Top`** or **`Top & Bottom`** status-bar mode (`Settings → OrbitR
 > **`Bottom menu → Gear tab → Alt Status Bar → Off`** *(long-press **Off** to save as default)*
 
 *(Note: `Top menu → Gear → Status bar → Alt status bar` only configures its fields rather than turning the header off.)*
+
+### Onyx Boox Frontlight (Android JNI Note)
+
+On Onyx Boox devices where stock KOReader falls back to Android's generic light driver, **`Frontlight driver = Auto`** (or **`Boox Onyx SDK (JNI)`** / **`Boox Onyx Warmth (JNI)`**) safely probes KOReader's bundled Onyx light controllers. If Android blocks reflective access via hidden-API policy, run this once over ADB and restart KOReader:
+
+```bash
+adb shell settings put global hidden_api_policy 1
+```
 
 ## Testing & Packaging
 

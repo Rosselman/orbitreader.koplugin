@@ -1751,10 +1751,10 @@ end
 print("orbitreader smoke suite")
 
 -- ---------------------------------------------------------------- meta & guard
-test("Meta: _meta.lua exposes name and v1.2.0 version", function()
+test("Meta: _meta.lua exposes name and v1.3.0 version", function()
     local meta = dofile("orbitreader.koplugin/_meta.lua")
     eq(meta.name, "orbitreader")
-    eq(meta.version, "1.2.0")
+    eq(meta.version, "1.3.0")
     truthy(type(meta.fullname) == "string" and meta.fullname ~= "")
     truthy(type(meta.description) == "string" and meta.description ~= "")
 end)
@@ -4232,12 +4232,12 @@ test("Menu hook: toggle permutations restore exact rawget slots, suppress ShowCo
     eq(plugin._menu_opening, false); eq(plugin._stock_menu_bypass, false)
     ui.menu:onCloseReaderMenu()
 
-    -- Overlay hold on Menu pill opens stock menu directly.
+    -- Overlay hold on Menu pill no longer exposes a stock menu shortcut.
     local ov = openOverlay(ui, plugin)
     clearLog()
     ov:onOrbitHold(nil, { pos = hitCenter(ov, "menu") })
-    eq(count("stockshow"), 1); eq(count("showmenu"), 1)
-    ui.menu:onCloseReaderMenu()
+    eq(count("stockshow"), 0); eq(count("showmenu"), 0)
+    ov:close()
 
     -- Toggle permutation 1: off sys_menu first, then config_sheet.
     plugin:setSetting("sys_menu", false); plugin:onSettingChanged("sys_menu")
@@ -4289,18 +4289,39 @@ test("SysMenu: Book/Device/System tabs, one-shot setUpdateItemTable & full touch
     eq(count("set_update_item_table"), 1, "never called while tab_item_table non-nil")
     sm:paintTo(newBB(), 0, 0)
 
-    -- Book tab Sync now dispatches quiet = true + shows Notification toast.
+    -- Deduplicated SysMenu opens on Device tab by default, with NO BookOrbit/HUD duplicates or Stock Menu.
+    eq(sm.active_tab, 2, "SysMenu defaults to Device tab")
+    for _, h in ipairs(sm.hits) do
+        local a = h.action
+        if a then
+            truthy(a.kind ~= "bo_dashboard" and a.kind ~= "bo_thisbook" and a.kind ~= "bo_sync", "no duplicate BookOrbit pills")
+            truthy(a.kind ~= "header_search", "no duplicate header search icon")
+            if a.kind == "curated" then
+                truthy(a.label ~= "Stock Menu…" and a.label ~= "Typography & Style"
+                    and a.label ~= "Table of Contents" and a.label ~= "Bookmarks & Notes"
+                    and a.label ~= "Search in Book", "no removed shortcut: " .. tostring(a.label))
+            end
+        end
+    end
+
+    -- Overlay Row 1 exposes compact Sync pill when BookOrbit is available.
+    OrbitSysMenu.close(ui)
+    local ov = openOverlay(ui, plugin)
     clearLog()
-    truthy(tapSheetHit(sm, "bo_sync"))
-    eq(#bo_calls, 1)
+    ov:onOrbitTap(nil, { pos = hitCenter(ov, "sync") })
+    eq(#bo_calls, 1, "Overlay Sync dispatched onBookOrbitSyncBook")
     eq(bo_calls[1].quiet, true)
     truthy(count("notification", function(e) return e[1] == "Synced with BookOrbit" end) == 1)
 
-    -- Device tab rows paint cleanly & Full E Ink Refresh fires.
+    -- Device tab inline Frontlight card renders & Full E Ink Refresh fires.
     ui.menu:onShowMenu()
     sm = OrbitSysMenu.current(ui)
-    sm:switchMenuTab(2)
     sm:paintTo(newBB(), 0, 0)
+    local has_inline_fl = false
+    for _, h in ipairs(sm.hits) do
+        if h.action and h.action.kind == "fl_toggle" then has_inline_fl = true end
+    end
+    truthy(has_inline_fl, "inline Frontlight card shown at top of Device tab")
     clearLog()
     truthy(tapSheetHit(sm, "curated", function(a) return a.label == "Full E Ink Refresh" end))
     eq(count("refresh_full"), 1)
@@ -4457,71 +4478,147 @@ test("Client mode: onHome intercepts before ReaderUI, clears suspendRepaints, ho
     eq(gsettings_writes, 0)
 end)
 
-test("Frontlight: AndroidPowerD quirks, wide warmth stall guard, presets, Overlay pill, Stock & pcall fallback", function()
+test("Frontlight: interactive sliders, top popover, long-press toggle, Onyx JNI drivers & hidden_api hint", function()
     reset()
     local ui = makeUI()
     local plugin = newPlugin(ui)
     plugin:onReaderReady()
     truthy(OrbitFrontlight.isEnabled(ui))
 
-    -- Overlay Light pill emits ShowFlDialog and opens OrbitFrontlight (NOT Device.showLightDialog).
+    -- Long-press [☼] pill on OrbitOverlay toggles frontlight On/Off in place.
     local ov = openOverlay(ui, plugin)
+    local was_on = powerd.is_fl_on
+    ov:onOrbitHold(nil, { pos = hitCenter(ov, "light") })
+    eq(powerd.is_fl_on, not was_on, "long-press Light pill toggled frontlight in place")
+    ov:paintTo(newBB(), 0, 0)
+    ov:onOrbitHold(nil, { pos = hitCenter(ov, "light") })
+    eq(powerd.is_fl_on, was_on, "second long-press toggled back")
+
+    -- Short tap [☼] pill closes Overlay and opens top-anchored OrbitFrontlight (no Stock pill!).
+    ov:paintTo(newBB(), 0, 0)
     ov:onOrbitTap(nil, { pos = hitCenter(ov, "light") })
     local card = OrbitFrontlight.current(ui)
     truthy(card and UIManager:isWidgetShown(card), "frontlight card shown")
+    truthy(card.card_rect.y < 100, "frontlight popover anchored near top bezel")
     eq(count("lightdialog"), 0, "singleton Device.showLightDialog untouched")
     card:paintTo(newBB(), 0, 0)
+    for _, h in ipairs(card.hits) do
+        truthy(not (h.action and h.action.kind == "stock"), "no Stock pill on LightCard")
+    end
 
     -- Off calls turnOffFrontlight() preserving fl_intensity.
+    clearLog()
     local resume_before = powerd.resume_calls
-    truthy(tapSheetHit(card, "toggle"))
+    truthy(tapSheetHit(card, "fl_toggle"))
     eq(powerd.is_fl_on, false)
     eq(powerd.fl_intensity, 40, "fl_intensity preserved on turnOff")
     eq(count("fl_turn_off"), 1)
     truthy(powerd.resume_calls > resume_before, "updateResumeFrontlightState called")
 
-    -- On re-reads isFrontlightOn() even though AndroidPowerD:turnOnFrontlightHW returns false.
+    -- On re-reads isFrontlightOn() and restores previous nonzero brightness.
     card:paintTo(newBB(), 0, 0)
-    truthy(tapSheetHit(card, "toggle"))
+    truthy(tapSheetHit(card, "fl_toggle"))
     eq(powerd.is_fl_on, true)
     eq(powerd.fl_intensity, 40)
 
-    -- On when fl_intensity <= fl_min falls back to > fl_min!
-    powerd.is_fl_on = false
-    powerd.fl_intensity = powerd.fl_min
-    card:turnOn()
-    eq(powerd.is_fl_on, true)
-    truthy(powerd.fl_intensity > powerd.fl_min, "fallback intensity > fl_min")
-
-    -- Wide-range (0..255) warmth ±1 step never stalls on rounding back to same 0..100 ko value.
-    local w_before = powerd.fl_warmth
-    truthy(card:stepWarmth(1))
-    truthy(powerd.fl_warmth > w_before, "warmth advanced past rounding stall")
-
-    -- Presets work.
+    -- Track tap maps 0%, 50%, 100% accurately.
     card:paintTo(newBB(), 0, 0)
-    truthy(tapSheetHit(card, "preset", function(a) return a.value == powerd.fl_min end))
+    local b_track = card.tracks.brightness
+    truthy(b_track and b_track.dimen, "brightness track registered")
+    local tx, tw, ty = b_track.dimen.x, b_track.dimen.w, b_track.dimen.y + math.floor(b_track.dimen.h / 2)
+    card:onTap(nil, { pos = { x = tx + math.floor(tw * 0.5), y = ty } })
+    card:paintTo(newBB(), 0, 0)
+    local st50 = OrbitFrontlight.getState(ui, plugin)
+    truthy(math.abs(st50.brightness_pct - 50) <= 2, "50% track tap applied")
+
+    card:onTap(nil, { pos = { x = tx + tw, y = ty } })
+    card:paintTo(newBB(), 0, 0)
+    eq(OrbitFrontlight.getState(ui, plugin).brightness_pct, 100, "100% track tap applied")
+
+    card:onTap(nil, { pos = { x = tx, y = ty } })
+    card:paintTo(newBB(), 0, 0)
+    eq(OrbitFrontlight.getState(ui, plugin).brightness_pct, 0, "0% track tap turns off")
     eq(powerd.is_fl_on, false)
+
+    -- Adjusting Brightness +5% while Off auto-turns light On!
+    truthy(tapSheetHit(card, "fl_step", function(a) return a.target == "brightness" and a.delta == 5 end))
+    eq(powerd.is_fl_on, true, "+5% auto-turned frontlight On")
     card:paintTo(newBB(), 0, 0)
-    truthy(tapSheetHit(card, "preset", function(a) return a.value > 70 end))
-    eq(powerd.is_fl_on, true); truthy(powerd.fl_intensity > 70)
 
-    -- Stock… pill closes card and invokes stock onShowFlDialog.
+    -- Long-press '+' jumps to 100%, long-press '-' jumps to 0%.
+    local plus_hit, minus_hit
+    for _, h in ipairs(card.hits) do
+        if h.action and h.action.kind == "fl_step" and h.action.target == "brightness" then
+            if h.action.delta > 0 then plus_hit = h else minus_hit = h end
+        end
+    end
+    truthy(plus_hit and minus_hit, "stepper +/- hits found")
+    card:onHold(nil, { pos = { x = plus_hit.dimen.x + 5, y = plus_hit.dimen.y + 5 } })
+    eq(OrbitFrontlight.getState(ui, plugin).brightness_pct, 100, "hold + jumped to 100%")
     card:paintTo(newBB(), 0, 0)
-    clearLog()
-    truthy(tapSheetHit(card, "stock"))
-    eq(OrbitFrontlight.current(ui), nil)
-    eq(count("stock_fl_dialog"), 1)
+    for _, h in ipairs(card.hits) do
+        if h.action and h.action.kind == "fl_step" and h.action.target == "brightness" and h.action.delta < 0 then
+            minus_hit = h
+        end
+    end
+    card:onHold(nil, { pos = { x = minus_hit.dimen.x + 5, y = minus_hit.dimen.y + 5 } })
+    eq(OrbitFrontlight.getState(ui, plugin).brightness_pct, 0, "hold - jumped to 0%")
 
-    -- Throwing powerd triggers clean pcall fallback to stock onShowFlDialog.
-    powerd._throw = true
-    clearLog()
-    ui:handleEvent(Event:new("ShowFlDialog"))
-    eq(OrbitFrontlight.current(ui), nil)
-    eq(count("stock_fl_dialog"), 1)
-    powerd._throw = false
+    -- Warmth +5% step works smoothly across wide Android range (0..255).
+    local w_before = OrbitFrontlight.getState(ui, plugin).warmth_pct
+    truthy(OrbitFrontlight.stepWarmth(ui, plugin, 5))
+    truthy(OrbitFrontlight.getState(ui, plugin).warmth_pct > w_before, "warmth +5% advanced")
 
-    -- Disable restores exact rawget slot.
+    -- Test Onyx JNI driver routing ("onyx_sdk", "onyx_warmth", "off", reflection error hint).
+    OrbitFrontlight.close(ui)
+    local jni_state = { b = 128, w = 64, last_cls = nil }
+    local fake_ctrl = {
+        name = "onyx_sdk",
+        min_brightness = 0, max_brightness = 255,
+        min_warmth = 0, max_warmth = 255,
+        hasWarmth = function() return true end,
+        getBrightness = function() return jni_state.b end,
+        setBrightness = function(_, v) jni_state.b = v end,
+        getWarmth = function() return jni_state.w end,
+        setWarmth = function(_, v) jni_state.w = v end,
+    }
+    OrbitFrontlight._jni_bridge = function(cls_key)
+        jni_state.last_cls = cls_key
+        fake_ctrl.name = cls_key
+        return fake_ctrl
+    end
+    plugin:setSetting("frontlight_driver", "onyx_sdk")
+    local ox_st = OrbitFrontlight.getState(ui, plugin)
+    eq(jni_state.last_cls, "onyx_sdk")
+    truthy(ox_st.available and ox_st.has_warmth)
+    truthy(math.abs(ox_st.brightness_pct - 50) <= 1)
+    OrbitFrontlight.setBrightnessPct(ui, plugin, 80)
+    eq(jni_state.b, 204, "80% mapped to 204/255")
+    OrbitFrontlight.turnOff(ui, plugin)
+    eq(jni_state.b, 0, "turnOff wrote 0 to Onyx controller")
+    OrbitFrontlight.turnOn(ui, plugin)
+    eq(jni_state.b, 204, "turnOn restored cached 80% on Onyx controller")
+
+    plugin:setSetting("frontlight_driver", "onyx_warmth")
+    OrbitFrontlight.setWarmthPct(ui, plugin, 100)
+    eq(jni_state.last_cls, "onyx_warmth")
+    eq(jni_state.w, 255, "100% warmth mapped to 255")
+
+    -- Reflection blocked by hidden_api_policy -> non-crashing hint surfaced!
+    OrbitFrontlight._jni_bridge = function() return nil, "java.lang.NoSuchMethodException hidden API denied" end
+    local hint_st = OrbitFrontlight.getState(ui, plugin)
+    eq(hint_st.available, false)
+    truthy(hint_st.hint and hint_st.hint:find("hidden_api_policy 1", 1, true) ~= nil, "hidden_api_policy hint surfaced")
+
+    -- frontlight_driver = "off" hides [☼] on Overlay and inline card on SysMenu.
+    plugin:setSetting("frontlight_driver", "off")
+    eq(OrbitFrontlight.isAvailable(ui, plugin), false)
+    local ov_off = openOverlay(ui, plugin)
+    eq(pcall(hitCenter, ov_off, "light"), false, "[☼] pill hidden when frontlight_driver = off")
+    ov_off:close()
+
+    OrbitFrontlight._jni_bridge = nil
+    plugin:setSetting("frontlight_driver", "auto")
     plugin:setSetting("frontlight_card", false); plugin:onSettingChanged("frontlight_card")
     eq(rawget(ui.devicelistener, "onShowFlDialog"), nil)
     eq(gsettings_writes, 0)
@@ -4830,36 +4927,35 @@ test("OrbitSysMenu: top-hung geometry, scrim lifecycle, header search & BookOrbi
     truthy(not UIManager:isWidgetShown(sm), "north closes")
     eq(activeCopiedBBCount(), 0, "scrim freed on close")
 
-    -- Header search button closes menu and launches full-text search input.
-    local search_opened = false
-    ui.search.onShowFulltextSearchInput = function() search_opened = true end
+    -- Header search button & duplicate BookOrbit pills are removed; closing dirties full screen.
     ui.menu:onShowMenu()
     sm = OrbitSysMenu.current(ui)
     sm:paintTo(newBB(), 0, 0)
-    truthy(tapSheetHit(sm, "header_search"))
-    truthy(search_opened, "header search triggered")
-    eq(OrbitSysMenu.current(ui), nil)
-    eq(activeCopiedBBCount(), 0)
-
-    -- ← BookOrbit closes menu, frees scrim, and dirties full screen BEFORE bridge runs.
-    local checked_bridge = false
-    ui.bookorbit = {
-        ui = ui,
-        openBookOrbit = function()
-            assert(not UIManager:isWidgetShown(sm), "menu must be closed before BookOrbit runs")
-            assert(sm.backdrop_bb == nil, "backdrop_bb must be freed before BookOrbit runs")
-            assert(activeCopiedBBCount() == 0, "no leaked BlitBuffers before BookOrbit runs")
-            local d = last("dirty")
-            assert(d and d[1] == ui and d[3] == nil, "root dirtied full screen before BookOrbit runs")
-            checked_bridge = true
-        end,
-    }
-    ui.menu:onShowMenu()
-    sm = OrbitSysMenu.current(ui)
-    sm:paintTo(newBB(), 0, 0)
+    for _, h in ipairs(sm.hits) do
+        local k = h.action and h.action.kind
+        truthy(k ~= "header_search" and k ~= "bo_dashboard" and k ~= "bo_thisbook" and k ~= "bo_sync",
+            "removed duplicate action: " .. tostring(k))
+    end
     clearLog()
-    truthy(tapSheetHit(sm, "bo_dashboard"))
-    truthy(checked_bridge, "BookOrbit bridge verified clean state")
+    sm:close()
+    local d = last("dirty")
+    truthy(d and d[1] == ui and d[3] == nil, "closing top-hung menu dirties full screen cleanly")
+    -- When _bookRows() is empty, SysMenu collapses cleanly to Device | System.
+    local saved_tabs = ui.menu.tab_item_table
+    ui.menu.tab_item_table = { { id = "setting", { id = "screen_rotation", text = "Rotation", callback = function() end } } }
+    ui.menu:onShowMenu()
+    sm = OrbitSysMenu.current(ui)
+    sm:paintTo(newBB(), 0, 0)
+    local tab_hits = {}
+    for _, h in ipairs(sm.hits) do
+        if h.action and h.action.kind == "tab" then table.insert(tab_hits, h.action.index) end
+    end
+    eq(#tab_hits, 2, "Book tab collapsed away when empty (Device | System)")
+    eq(tab_hits[1], 2); eq(tab_hits[2], 3)
+    eq(sm.active_tab, 2, "Device tab active")
+    sm:close()
+    ui.menu.tab_item_table = saved_tabs
+
     eq(activeTextBoxCount(), 0)
     eq(activeCopiedBBCount(), 0)
     eq(gsettings_writes, 0)

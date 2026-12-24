@@ -591,22 +591,13 @@ function ConfigSheet:buildHeader(inner)
     local gap = px(8)
     local close = Theme.pill{ palette = p, hits = hits, h = 40, w = px(40), kind = "ghost",
         icon = "orbit.close", icon_size = 20, action = { kind = "close" } }
-    local n = #self.options
-    local stock = Theme.pill{ palette = p, hits = hits, h = 40, s = 12, pad_x = 10,
-        icon = "orbit.sliders", icon_size = 16, label = _("Stock"), action = { kind = "stock" } }
-    local tabs_w = inner - close:getSize().w - stock:getSize().w - 2 * gap
-    if tabs_w < n * px(40) then
-        stock:free()
-        stock = Theme.pill{ palette = p, hits = hits, h = 40, w = px(40),
-            icon = "orbit.sliders", icon_size = 16, action = { kind = "stock" } }
-        tabs_w = inner - close:getSize().w - stock:getSize().w - 2 * gap
-    end
+    local tabs_w = inner - close:getSize().w - gap
     local items = {}
     for i, tab in ipairs(self.options) do items[i] = { icon = tab.icon or "appbar.settings" } end
     local tabs = Theme.segmented{ palette = p, w = tabs_w, h = 40, items = items, selected = self.tab,
         hits = hits, icon_size = 24, action_for = function(i) return { kind = "tab", i = i } end }
     return HorizontalGroup:new{ align = "center",
-        tabs, HorizontalSpan:new{ width = gap }, stock, HorizontalSpan:new{ width = gap }, close,
+        tabs, HorizontalSpan:new{ width = gap }, close,
     }
 end
 
@@ -836,8 +827,6 @@ function ConfigSheet:onAction(action)
     local kind = action.kind
     if kind == "close" then
         self:dismiss()
-    elseif kind == "stock" then
-        self:showStock()
     elseif kind == "tab" then
         self:setTab(action.i)
     elseif kind == "page" then

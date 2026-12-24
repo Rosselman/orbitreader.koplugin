@@ -30,6 +30,12 @@ local _ = require("gettext")
 local OrbitList = require("orbit_list_ui")
 local Theme = require("orbit_theme")
 
+local function frontlightMod()
+    local ok, mod = pcall(require, "orbit_frontlight")
+    if ok and type(mod) == "table" then return mod end
+    return nil
+end
+
 local Screen = Device.screen
 local INK = Theme.INK
 local px = Theme.px
@@ -254,7 +260,7 @@ local SysMenu = InputContainer:extend{
     anchor = "top",
     backdrop = true,
     backdrop_bb = nil,
-    active_tab = 1, -- 1=Book, 2=Device, 3=System
+    active_tab = 2, -- 1=Book (when non-empty), 2=Device (default), 3=System
     page = 1,
     tab_item_table = nil,
     item_table = nil,
@@ -263,8 +269,12 @@ local SysMenu = InputContainer:extend{
     card = nil,
     card_rect = nil,
     hits = nil,
+    tracks = nil,
     plan = nil,
     _closed = false,
+    _scrub_target = nil,
+    _preview_brightness = nil,
+    _preview_warmth = nil,
 }
 
 function SysMenu:init()
@@ -277,6 +287,7 @@ function SysMenu:init()
     local sw, sh = Screen:getWidth(), Screen:getHeight()
     self.dimen = Geom:new{ x = 0, y = 0, w = sw, h = sh }
     self.hits = {}
+    self.tracks = {}
     if self.backdrop then
         self.backdrop_bb = OrbitList.captureBackdrop(sw, sh)
     end
@@ -284,6 +295,8 @@ function SysMenu:init()
     self.ges_events = {
         Tap = { GestureRange:new{ ges = "tap", range = self.dimen } },
         Hold = { GestureRange:new{ ges = "hold", range = self.dimen } },
+        Pan = { GestureRange:new{ ges = "pan", range = self.dimen } },
+        PanRelease = { GestureRange:new{ ges = "pan_release", range = self.dimen } },
         Swipe = { GestureRange:new{ ges = "swipe", range = self.dimen } },
     }
     if Device:hasKeys() then
@@ -450,38 +463,15 @@ end
 
 -- ------------------------------------------------------------- row lists
 function SysMenu:_bookRows()
-    local ui, plugin = self.ui, self.plugin
     local rows = {}
-    if ui.config then
-        table.insert(rows, {
-            kind = "curated", icon = "orbit.style", label = _("Typography & Style"),
-            run = function() self:closeMenu(); ui.config:onShowConfigMenu() end,
-        })
-    end
-    if ui.toc then
-        table.insert(rows, {
-            kind = "curated", icon = "orbit.list", label = _("Table of Contents"),
-            run = function() self:closeMenu(); ui.toc:onShowToc() end,
-        })
-    end
-    if ui.bookmark then
-        table.insert(rows, {
-            kind = "curated", icon = "orbit.bookmarks", label = _("Bookmarks & Notes"),
-            run = function() self:closeMenu(); ui.bookmark:onShowBookmark() end,
-        })
-    end
-    if ui.search then
-        table.insert(rows, {
-            kind = "curated", icon = "orbit.search", label = _("Search in Book"),
-            run = function() self:closeMenu(); ui.search:onShowFulltextSearchInput() end,
-        })
-    end
     local matched = {
         { id = "go_to", icon = "orbit.arrow-left", label = _("Go to Page") },
         { id = "page_browser", icon = "orbit.list", label = _("Page Browser") },
         { id = "book_map", icon = "orbit.book", label = _("Book Map") },
         { id = "skim_to", icon = "orbit.sliders", label = _("Skim Document") },
         { id = "book_info", icon = "orbit.note", label = _("Document Info") },
+        { id = "book_status", icon = "orbit.note", label = _("Book Status") },
+        { id = "statistics", icon = "orbit.list", label = _("Reading Statistics") },
         { id = "autoturn", icon = "orbit.refresh", label = _("Autoturn") },
     }
     for _i, spec in ipairs(matched) do
@@ -498,16 +488,6 @@ end
 function SysMenu:_deviceRows()
     local ui = self.ui
     local rows = {}
-    if Device.hasFrontlight and Device:hasFrontlight() then
-        table.insert(rows, {
-            kind = "curated", icon = "orbit.sun", label = _("Frontlight & Warmth"),
-            value = frontlightStatusText(),
-            run = function()
-                self:closeMenu()
-                ui:handleEvent(Event:new("ShowFlDialog"))
-            end,
-        })
-    end
     table.insert(rows, {
         kind = "curated", icon = "orbit.moon", label = _("Night Mode"),
         checkable = true,
@@ -573,13 +553,6 @@ function SysMenu:_systemRootRows()
             })
         end
     end
-    table.insert(rows, {
-        kind = "curated", icon = "orbit.menu", label = _("Stock Menu…"),
-        run = function()
-            self:closeMenu()
-            if plugin and plugin.openStockMenu then plugin:openStockMenu() end
-        end,
-    })
     table.insert(rows, {
         kind = "curated", icon = "orbit.book", label = _("KOReader File Browser"),
         run = function()
@@ -757,6 +730,7 @@ function SysMenu:build()
     local prev_rect = self.card_rect and self.card_rect:copy() or nil
     self:freeCard()
     self.hits = {}
+    self.tracks = {}
 
     local p = self.palette
     local ui = self.ui
@@ -784,22 +758,15 @@ function SysMenu:build()
     local max_h = math.floor(sh * 0.85)
     local gap = px(10)
 
-    -- BookOrbit-matched header row: title + subtitle | statusCluster + search + close.
-    local right_items = {
+    -- BookOrbit-matched header row: title + subtitle | statusCluster + close (no duplicate search icon).
+    local right_grp = hgroup({
         Theme.statusCluster(ui, { palette = p }),
         HorizontalSpan:new{ width = px(6) },
-    }
-    if ui.search then
-        table.insert(right_items, Theme.pill{
+        Theme.pill{
             palette = p, hits = self.hits, h = 34, w = px(34), kind = "ghost",
-            icon = "orbit.search", icon_size = 18, action = { kind = "header_search" },
-        })
-    end
-    table.insert(right_items, Theme.pill{
-        palette = p, hits = self.hits, h = 34, w = px(34), kind = "ghost",
-        icon = "orbit.close", icon_size = 18, action = { kind = "close" },
-    })
-    local right_grp = hgroup(right_items, "center")
+            icon = "orbit.close", icon_size = 18, action = { kind = "close" },
+        },
+    }, "center")
     local right_w = right_grp:getSize().w
 
     local b_title, b_author = bookMeta(ui)
@@ -817,12 +784,27 @@ function SysMenu:build()
         right_grp,
     }, "center")
 
-    -- Segmented Book · Device · System tab bar below header.
+    -- Collapse Book tab cleanly when no non-HUD book utilities remain.
+    local book_rows = self:_bookRows()
+    local has_book_tab = #book_rows > 0
+    if (not has_book_tab) and self.active_tab == 1 then
+        self.active_tab = 2
+    end
+    local tab_items, tab_map, selected_seg
+    if has_book_tab then
+        tab_items = { { label = _("Book") }, { label = _("Device") }, { label = _("System") } }
+        tab_map = { 1, 2, 3 }
+        selected_seg = self.active_tab
+    else
+        tab_items = { { label = _("Device") }, { label = _("System") } }
+        tab_map = { 2, 3 }
+        selected_seg = (self.active_tab == 3) and 2 or 1
+    end
     local tabs = Theme.segmented{
         palette = p, w = inner, h = 38, s = 13, hits = self.hits,
-        selected = self.active_tab,
-        items = { { label = _("Book") }, { label = _("Device") }, { label = _("System") } },
-        action_for = function(i) return { kind = "tab", index = i } end,
+        selected = selected_seg,
+        items = tab_items,
+        action_for = function(i) return { kind = "tab", index = tab_map[i] } end,
     }
     local parts = {
         header,
@@ -831,36 +813,22 @@ function SysMenu:build()
     }
     local chrome_h = 2 * pad_v + v_borders + header:getSize().h + gap + tabs:getSize().h + gap
 
-    -- Book tab primary BookOrbit action pills.
-    if self.active_tab == 1 then
-        local bo_avail = self.plugin and self.plugin.Bridge and self.plugin.Bridge.available(ui)
-        local bgap = px(6)
-        local bw = math.floor((inner - 2 * bgap) / 3)
-        local bo_row = hgroup({
-            Theme.pill{
-                palette = p, hits = self.hits, h = 40, w = bw, s = 12, pad_x = 8,
-                icon = "orbit.arrow-left", icon_size = 15, label = _("BookOrbit"),
-                enabled = bo_avail == true,
-                action = { kind = "bo_dashboard" },
-            },
-            HorizontalSpan:new{ width = bgap },
-            Theme.pill{
-                palette = p, hits = self.hits, h = 40, w = bw, s = 12, pad_x = 8,
-                icon = "orbit.book", icon_size = 15, label = _("This book"),
-                enabled = bo_avail == true,
-                action = { kind = "bo_thisbook" },
-            },
-            HorizontalSpan:new{ width = bgap },
-            Theme.pill{
-                palette = p, hits = self.hits, h = 40, w = inner - 2 * bw - 2 * bgap, s = 12, pad_x = 8,
-                icon = "orbit.sync", icon_size = 15, label = _("Sync now"),
-                enabled = bo_avail == true,
-                action = { kind = "bo_sync" },
-            },
-        }, "center")
-        table.insert(parts, VerticalSpan:new{ width = px(8) })
-        table.insert(parts, bo_row)
-        chrome_h = chrome_h + bo_row:getSize().h + px(8)
+    -- Inline BookOrbit Frontlight & Warmth sliders at top of Device tab.
+    if self.active_tab == 2 then
+        local Fl = frontlightMod()
+        if Fl and Fl.buildInlineCard and Fl.isAvailable and Fl.isAvailable(ui, self.plugin) then
+            local fl_card = Fl.buildInlineCard(ui, self.plugin, inner, p, self.hits, self.tracks, {
+                title_size = 14,
+                show_close = false,
+                preview_brightness = self._preview_brightness,
+                preview_warmth = self._preview_warmth,
+            })
+            if fl_card then
+                table.insert(parts, VerticalSpan:new{ width = gap })
+                table.insert(parts, fl_card)
+                chrome_h = chrome_h + fl_card:getSize().h + gap
+            end
+        end
     end
 
     -- Optional System drill-down breadcrumb bar.
@@ -1110,27 +1078,40 @@ function SysMenu:onTap(_args, ges)
     local a = hit.action
     if a.kind == "close" then
         self:closeMenu()
-    elseif a.kind == "header_search" then
-        self:closeMenu()
-        if self.ui and self.ui.search and type(self.ui.search.onShowFulltextSearchInput) == "function" then
-            self.ui.search:onShowFulltextSearchInput()
-        end
     elseif a.kind == "tab" then
         self:switchMenuTab(a.index)
     elseif a.kind == "page" then
         self:turn(a.d)
     elseif a.kind == "crumb" then
         self:popToDepth(a.depth)
-    elseif a.kind == "bo_dashboard" then
-        self:closeMenu()
-        if self.plugin and self.plugin.Bridge then self.plugin.Bridge.openDashboard(self.ui) end
-    elseif a.kind == "bo_thisbook" then
-        self:closeMenu()
-        if self.plugin and self.plugin.Bridge then self.plugin.Bridge.openThisBook(self.ui) end
-    elseif a.kind == "bo_sync" then
-        self:closeMenu()
-        if self.plugin and self.plugin.Bridge and self.plugin.Bridge.syncBook then
-            self.plugin.Bridge.syncBook(self.ui)
+    elseif a.kind == "fl_toggle" then
+        local Fl = frontlightMod()
+        if Fl and Fl.toggle then
+            Fl.toggle(self.ui, self.plugin)
+            self:_refresh()
+        end
+    elseif a.kind == "fl_step" then
+        local Fl = frontlightMod()
+        if Fl then
+            if a.target == "brightness" then
+                Fl.stepBrightness(self.ui, self.plugin, a.delta)
+            elseif a.target == "warmth" then
+                Fl.stepWarmth(self.ui, self.plugin, a.delta)
+            end
+            self:_refresh()
+        end
+    elseif a.kind == "fl_track" then
+        local Fl = frontlightMod()
+        if Fl and Fl.pctFromTrackPos then
+            local pct = Fl.pctFromTrackPos(self.tracks and self.tracks[a.target], pos.x)
+            if pct ~= nil then
+                if a.target == "brightness" then
+                    Fl.setBrightnessPct(self.ui, self.plugin, pct)
+                elseif a.target == "warmth" then
+                    Fl.setWarmthPct(self.ui, self.plugin, pct)
+                end
+                self:_refresh()
+            end
         end
     elseif a.kind == "curated" then
         if a.run then a.run() end
@@ -1158,10 +1139,76 @@ function SysMenu:onHold(_args, ges)
     local hit = Theme.findHit(self.hits, pos)
     if not (hit and hit.action) then return false end
     local a = hit.action
+    if a.kind == "fl_step" and a.edge ~= nil then
+        local Fl = frontlightMod()
+        if Fl then
+            if a.target == "brightness" then
+                Fl.setBrightnessPct(self.ui, self.plugin, a.edge)
+            elseif a.target == "warmth" then
+                Fl.setWarmthPct(self.ui, self.plugin, a.edge)
+            end
+            self:_refresh()
+        end
+        return true
+    end
     if a.kind == "sys_tap" or a.kind == "sys_item" then
         return self:_execSysHold(a.item)
     end
     return false
+end
+
+function SysMenu:onPan(_args, ges)
+    if self._closed or not self:_isTopWindow() then return true end
+    local pos = ges and ges.pos
+    if not (pos and self.tracks) then return true end
+    if not self._scrub_target then
+        local start = ges.start_pos or pos
+        for target, wgt in pairs(self.tracks) do
+            if inside(wgt.dimen, start) then
+                self._scrub_target = target
+                break
+            end
+        end
+    end
+    if not self._scrub_target then return true end
+    local Fl = frontlightMod()
+    local pct = Fl and Fl.pctFromTrackPos and Fl.pctFromTrackPos(self.tracks[self._scrub_target], pos.x)
+    if pct ~= nil then
+        if self._scrub_target == "brightness" and pct ~= self._preview_brightness then
+            self._preview_brightness = pct
+            self:_refresh()
+        elseif self._scrub_target == "warmth" and pct ~= self._preview_warmth then
+            self._preview_warmth = pct
+            self:_refresh()
+        end
+    end
+    return true
+end
+
+function SysMenu:onPanRelease(_args, ges)
+    if self._scrub_target then
+        local target = self._scrub_target
+        self._scrub_target = nil
+        local pos_x = ges and ges.pos and ges.pos.x
+        local Fl = frontlightMod()
+        local pct = (target == "brightness" and self._preview_brightness) or (target == "warmth" and self._preview_warmth)
+        self._preview_brightness = nil
+        self._preview_warmth = nil
+        if Fl then
+            if pct == nil and pos_x then
+                pct = Fl.pctFromTrackPos(self.tracks and self.tracks[target], pos_x)
+            end
+            if pct ~= nil then
+                if target == "brightness" then
+                    Fl.setBrightnessPct(self.ui, self.plugin, pct)
+                else
+                    Fl.setWarmthPct(self.ui, self.plugin, pct)
+                end
+            end
+        end
+        self:_refresh()
+    end
+    return true
 end
 
 function SysMenu:onSwipe(_args, ges)
@@ -1220,11 +1267,11 @@ function OrbitSysMenu.open(ui, plugin, initial_tab_or_state)
     end
     OrbitSysMenu.close(ui)
 
-    local tab = 1
+    local tab = 2 -- Default to Device tab (Book tab holds only non-HUD utilities).
     local state = nil
     if type(initial_tab_or_state) == "table" then
         state = initial_tab_or_state
-        tab = state.tab or 1
+        tab = state.tab or 2
     elseif type(initial_tab_or_state) == "number" then
         tab = Theme.clamp(initial_tab_or_state, 1, 3)
     end

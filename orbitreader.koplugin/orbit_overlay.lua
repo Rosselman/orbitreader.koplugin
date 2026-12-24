@@ -37,6 +37,12 @@ local function footerMod()
     return nil
 end
 
+local function frontlightMod()
+    local ok, mod = pcall(require, "orbit_frontlight")
+    if ok and type(mod) == "table" then return mod end
+    return nil
+end
+
 local Screen = Device.screen
 local px = Theme.px
 
@@ -129,7 +135,19 @@ function OrbitOverlay:readState()
     if st.has_wifi then
         st.wifi_on = safe(function() return require("ui/network/manager"):isWifiOn() end, false)
     end
-    st.has_light = safe(function() return Device:hasFrontlight() end, false)
+    st.has_light = false
+    st.light_on = false
+    local Fl = frontlightMod()
+    if Fl and Fl.getState then
+        local fl_st = safe(function() return Fl.getState(ui, self.plugin) end, nil)
+        if fl_st and fl_st.available then
+            st.has_light = true
+            st.light_on = fl_st.is_on == true
+        end
+    else
+        st.has_light = safe(function() return Device:hasFrontlight() end, false)
+        st.light_on = powerd and safe(function() return powerd:isFrontlightOn() end, false) or false
+    end
     st.night = G_reader_settings and G_reader_settings:isTrue("night_mode") or false
     st.bookmarked = ui.bookmark and safe(function() return ui.bookmark:isPageBookmarked() end, false) or false
     local twelve = G_reader_settings and G_reader_settings:isTrue("twelve_hour_clock")
@@ -185,16 +203,26 @@ end
 
 function OrbitOverlay:buildTop(st, inner, gap)
     local p, hits = self.palette, self.hits
-    -- Primary row: BookOrbit actions + status cluster
+    -- Primary row: BookOrbit actions (+ compact Sync pill) + status cluster
     local left = {}
     if st.bookorbit then
-        table.insert(left, Theme.pill{ palette = p, hits = hits, h = 36, s = 14, pad_x = 14,
+        local compact_sync = inner < px(540)
+        table.insert(left, Theme.pill{ palette = p, hits = hits, h = 36, s = 14, pad_x = 12,
             icon = "orbit.arrow-left", icon_size = 16, label = _("BookOrbit"),
             action = { kind = "bookorbit" } })
-        table.insert(left, HorizontalSpan:new{ width = gap })
-        table.insert(left, Theme.pill{ palette = p, hits = hits, h = 36, s = 14, pad_x = 14,
+        table.insert(left, HorizontalSpan:new{ width = px(6) })
+        table.insert(left, Theme.pill{ palette = p, hits = hits, h = 36, s = 14, pad_x = 12,
             icon = "orbit.book", icon_size = 16, label = _("This book"),
             action = { kind = "thisbook" } })
+        if self.bridge and self.bridge.syncBook then
+            table.insert(left, HorizontalSpan:new{ width = px(6) })
+            table.insert(left, Theme.pill{ palette = p, hits = hits, h = 36,
+                w = compact_sync and px(36) or nil,
+                s = 13, pad_x = compact_sync and 0 or 10,
+                icon = "orbit.sync", icon_size = 15,
+                label = (not compact_sync) and _("Sync") or nil,
+                action = { kind = "sync" } })
+        end
     end
     local left_group = row(left)
     local left_w = left_group:getSize().w
@@ -508,13 +536,15 @@ function OrbitOverlay:onAction(action, pos)
     elseif kind == "thisbook" then
         self:close()
         self.bridge.openThisBook(ui)
+    elseif kind == "sync" then
+        self:close()
+        if self.bridge and self.bridge.syncBook then self.bridge.syncBook(ui) end
     elseif kind == "light" then
         self:closeAnd(function()
-            if ui.devicelistener then
-                ui:handleEvent(Event:new("ShowFlDialog"))
-            elseif Device.showLightDialog then
-                Device:showLightDialog()
-            else
+            local Fl = frontlightMod()
+            if Fl and Fl.open and Fl.isAvailable and Fl.isAvailable(ui, self.plugin) then
+                Fl.open(ui, self.plugin)
+            elseif ui.devicelistener then
                 ui:handleEvent(Event:new("ShowFlDialog"))
             end
         end)
@@ -587,14 +617,12 @@ function OrbitOverlay:onOrbitHold(_args, ges)
     local pos = ges and ges.pos
     if pos and self:inCards(pos) then
         local hit = Theme.findHit(self.hits, pos)
-        if hit and hit.action and hit.action.kind == "menu" then
-            self:closeAnd(function()
-                if self.plugin and self.plugin.openStockMenu then
-                    self.plugin:openStockMenu()
-                elseif self.ui.menu then
-                    self.ui.menu:onShowMenu()
-                end
-            end)
+        if hit and hit.action and hit.action.kind == "light" then
+            local Fl = frontlightMod()
+            if Fl and Fl.toggle then
+                Fl.toggle(self.ui, self.plugin)
+                self:refresh()
+            end
         end
     end
     return true

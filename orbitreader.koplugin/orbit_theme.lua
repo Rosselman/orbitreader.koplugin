@@ -964,6 +964,77 @@ function Theme.track(o)
     return Track:new{ width = o.w, height = o.h, opts = o }
 end
 
+--- E-Ink-friendly interactive slider row matching X4 Pro FrontlightPanelActivity:
+---   Label                                 XX%
+---   [−]  ══════●══════════  [+]
+--- Tapping the track jumps directly to the tapped 0..100% proportion; dragging
+--- previews locally and commits on pan_release. `-`/`+` step ±5%; long-press
+--- jumps to 0%/100%.
+--- o = { w, label, value_text, frac (0..1), palette, hits, kind, tracks,
+---       minus_enabled, plus_enabled, on_minus, on_plus, on_track }
+function Theme.sliderRow(o)
+    local p = o.palette or Theme.palette()
+    local w = o.w or px(320)
+    local gap = px(8)
+    local btn_h = 34
+    local btn_w = px(38)
+
+    local lbl = Theme.text(o.label or "", { s = 14, b = true, col = p.fg })
+    local val = Theme.text(o.value_text or "0%", { s = 13, b = true, col = p.muted })
+    local header = HorizontalGroup:new{ align = "center",
+        lbl,
+        HorizontalSpan:new{ width = math.max(px(6), w - lbl:getSize().w - val:getSize().w) },
+        val,
+    }
+
+    local minus_btn = Theme.pill{
+        palette = p, hits = o.hits, h = btn_h, w = btn_w, s = 18, pad_x = 0,
+        label = "−",
+        enabled = o.minus_enabled ~= false,
+        action = o.on_minus,
+    }
+    local plus_btn = Theme.pill{
+        palette = p, hits = o.hits, h = btn_h, w = btn_w, s = 18, pad_x = 0,
+        label = "+",
+        enabled = o.plus_enabled ~= false,
+        action = o.on_plus,
+    }
+
+    local track_w = math.max(px(60), w - 2 * btn_w - 2 * gap)
+    local track_wgt = Theme.track{
+        w = track_w,
+        h = px(btn_h),
+        bar_h = px(8),
+        border = 1,
+        border_col = INK.g8,
+        track = INK.white,
+        fill = Theme.isColor() and p.accent or INK.black,
+        frac = clamp(tonumber(o.frac) or 0, 0, 1),
+        palette = p,
+        knob = true,
+        knob_d = px(18),
+        knob_col = Theme.isColor() and p.accent or INK.black,
+        knob_ring = INK.white,
+    }
+    if o.tracks and o.kind then
+        o.tracks[o.kind] = track_wgt
+    end
+    local track_hit = Theme.hit(track_wgt, o.on_track, o.hits, true)
+
+    local controls = HorizontalGroup:new{ align = "center",
+        minus_btn,
+        HorizontalSpan:new{ width = gap },
+        track_hit,
+        HorizontalSpan:new{ width = gap },
+        plus_btn,
+    }
+    return VerticalGroup:new{ align = "left",
+        header,
+        Theme.span(0, px(4)),
+        controls,
+    }
+end
+
 -- ---------------------------------------------------------- status cluster
 local function safeCall(fn, default)
     local ok, res = pcall(fn)
