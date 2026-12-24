@@ -1751,10 +1751,10 @@ end
 print("orbitreader smoke suite")
 
 -- ---------------------------------------------------------------- meta & guard
-test("Meta: _meta.lua exposes name and v1.3.3 version", function()
+test("Meta: _meta.lua exposes name and v1.3.4 version", function()
     local meta = dofile("orbitreader.koplugin/_meta.lua")
     eq(meta.name, "orbitreader")
-    eq(meta.version, "1.3.3")
+    eq(meta.version, "1.3.4")
     truthy(type(meta.fullname) == "string" and meta.fullname ~= "")
     truthy(type(meta.description) == "string" and meta.description ~= "")
 end)
@@ -5427,6 +5427,7 @@ test("v1.3.1: ClassLoader.loadClass OnyxColor JNI, clamped slider thumb, no raw 
 
     local jni_log = { loaded = {}, global_refs = 0, local_dels = 0, ex_clears = 0, set_b = nil, set_w = nil }
     local pending_ex = false
+    local function forbidVariadic() error("variadic JNI forbidden on arm64") end
     local fake_env = {
         ExceptionCheck = function() return pending_ex and 1 or 0 end,
         ExceptionClear = function() pending_ex = false; jni_log.ex_clears = jni_log.ex_clears + 1 end,
@@ -5440,8 +5441,10 @@ test("v1.3.1: ClassLoader.loadClass OnyxColor JNI, clamped slider thumb, no raw 
         GetObjectArrayElement = function(_, arr, i) return arr[i + 1] end,
         GetObjectClass = function(_, obj) return { cls_of = obj } end,
         GetMethodID = function(_, cls, name, sig)
+            if name == "getClassLoader" then return { m = "getClassLoader", sig = sig } end
             if name == "loadClass" then return { m = "loadClass", sig = sig } end
             if name == "getMethods" then return { m = "getMethods" } end
+            if name == "getDeclaredMethods" then return { m = "getDeclaredMethods" } end
             if name == "getName" then return { m = "getName" } end
             if name == "getParameterTypes" then return { m = "getParameterTypes" } end
             if name == "<init>" and sig == "()V" then return { m = "init" } end
@@ -5459,8 +5462,20 @@ test("v1.3.1: ClassLoader.loadClass OnyxColor JNI, clamped slider thumb, no raw 
             return nil
         end,
         NewObject = function(_, cls) return { instance = cls } end,
-        CallObjectMethod = function(_, target, mid, arg)
-            if mid.m == "loadClass" then
+        -- Forbid all variadic JNI calls (broken on arm64 LuaJIT).
+        CallObjectMethod = forbidVariadic,
+        CallBooleanMethod = forbidVariadic,
+        CallIntMethod = forbidVariadic,
+        CallVoidMethod = forbidVariadic,
+        CallStaticObjectMethod = forbidVariadic,
+        CallStaticBooleanMethod = forbidVariadic,
+        CallStaticIntMethod = forbidVariadic,
+        CallStaticVoidMethod = forbidVariadic,
+        CallObjectMethodA = function(_, target, mid, jargs)
+            local arg = jargs and jargs[0] and jargs[0].l or nil
+            if mid.m == "getClassLoader" then
+                return { loader = true }
+            elseif mid.m == "loadClass" then
                 table.insert(jni_log.loaded, arg.jstr)
                 return { java_class = arg.jstr }
             elseif mid.m == "getMethods" then
@@ -5470,6 +5485,8 @@ test("v1.3.1: ClassLoader.loadClass OnyxColor JNI, clamped slider thumb, no raw 
                     { name = "getWarmth", params = {} },
                     { name = "setWarmth", params = { "int" } },
                 }
+            elseif mid.m == "getDeclaredMethods" then
+                return {}
             elseif mid.m == "getName" then
                 return { jstr = target.name }
             elseif mid.m == "getParameterTypes" then
@@ -5477,20 +5494,20 @@ test("v1.3.1: ClassLoader.loadClass OnyxColor JNI, clamped slider thumb, no raw 
             end
             return nil
         end,
-        CallBooleanMethod = function(_, _, mid)
+        CallBooleanMethodA = function(_, _, mid)
             if mid.m == "hasWarmth" then return 1 end
             return 0
         end,
-        CallIntMethod = function(_, _, mid)
+        CallIntMethodA = function(_, _, mid)
             if mid.m == "minB" or mid.m == "minW" then return 0 end
             if mid.m == "maxB" or mid.m == "maxW" then return 255 end
             if mid.m == "getB_act" then return 128 end
             if mid.m == "getW" then return 64 end
             return 0
         end,
-        CallVoidMethod = function(_, _, mid, a1, a2)
-            if mid.m == "setB_act" then jni_log.set_b = a2 end
-            if mid.m == "setW" then jni_log.set_w = a1 end
+        CallVoidMethodA = function(_, _, mid, jargs)
+            if mid.m == "setB_act" then jni_log.set_b = jargs[1].i end
+            if mid.m == "setW" then jni_log.set_w = jargs[0].i end
         end,
     }
     package.loaded["android"] = {
@@ -5516,7 +5533,8 @@ test("v1.3.1: ClassLoader.loadClass OnyxColor JNI, clamped slider thumb, no raw 
         return { policy = 1, dc_unlocked = true, can_write_settings = false }
     end
     local st = OrbitFrontlight.getState(ui, plugin)
-    eq(jni_log.loaded[1], "org.koreader.launcher.device.lights.OnyxCtmController", "auto skips legacy OnyxColorController and loads OnyxCtmController first")
+    eq(jni_log.loaded[1], "android.onyx.hardware.DeviceController", "auto probes DeviceController for onyx_direct first")
+    eq(jni_log.loaded[2], "org.koreader.launcher.device.lights.OnyxCtmController", "auto falls through to OnyxCtmController when DeviceController has no CTM channels")
     truthy(jni_log.global_refs >= 2, "class and instance promoted to global refs")
     truthy(jni_log.local_dels >= 2, "temporary local refs deleted")
     eq(st.driver, "onyx_ctm", "auto mode unified onto onyx_ctm")
@@ -5637,6 +5655,209 @@ test("v1.3.1: ClassLoader.loadClass OnyxColor JNI, clamped slider thumb, no raw 
         ls:close()
     end
 
+    eq(gsettings_writes, 0)
+end)
+
+test("v1.3.4: arm64-safe Call*MethodA JNI, CTM mix round-trip, 0..32 scale, slider offset & diagnostics", function()
+    reset()
+    -- 1. Source scan: ZERO variadic Call*Method( calls in orbit_frontlight.lua.
+    local f = assert(io.open("orbitreader.koplugin/orbit_frontlight.lua", "rb"))
+    local fl_src = f:read("*a")
+    f:close()
+    for line in fl_src:gmatch("[^\r\n]+") do
+        local stripped = line:gsub("%-%-.*$", "")
+        truthy(not stripped:find("CallStaticVoidMethod%s*%("), "no variadic CallStaticVoidMethod: " .. line)
+        truthy(not stripped:find("CallStaticIntMethod%s*%("), "no variadic CallStaticIntMethod: " .. line)
+        truthy(not stripped:find("CallStaticBooleanMethod%s*%("), "no variadic CallStaticBooleanMethod: " .. line)
+        truthy(not stripped:find("CallStaticObjectMethod%s*%("), "no variadic CallStaticObjectMethod: " .. line)
+        truthy(not stripped:find("CallVoidMethod%s*%("), "no variadic CallVoidMethod: " .. line)
+        truthy(not stripped:find("CallIntMethod%s*%("), "no variadic CallIntMethod: " .. line)
+        truthy(not stripped:find("CallBooleanMethod%s*%("), "no variadic CallBooleanMethod: " .. line)
+        truthy(not stripped:find("CallObjectMethod%s*%("), "no variadic CallObjectMethod: " .. line)
+    end
+
+    -- 2. CTM additive constant-power mixing math (Boox Control Center parity).
+    local b, w = OrbitFrontlight.ctmMixToPct(32, 223, 255)
+    eq(b, 100, "cold=32, warm=223, max=255 -> brightness 100%")
+    eq(w, 87, "cold=32, warm=223, max=255 -> warmth 87%")
+    local c_rt, w_rt = OrbitFrontlight.pctToCtmMix(100, 87, 255)
+    eq(c_rt, 33, "100%/87% round-trip cold ~33")
+    eq(w_rt, 222, "100%/87% round-trip warm ~222")
+    eq(c_rt + w_rt, 255, "constant-power sum preserved at 255")
+
+    local b0, w0 = OrbitFrontlight.ctmMixToPct(0, 0, 255)
+    eq(b0, 0)
+    eq(w0, 0)
+    local b_max32, w_max32 = OrbitFrontlight.ctmMixToPct(32, 0, 32)
+    eq(b_max32, 100, "discrete max=32, cur=32 -> 100%")
+    eq(w_max32, 0, "discrete max=32, cold-only -> warmth 0%")
+
+    -- 3. Strict Call*MethodA + jvalue[] test with DeviceController (0..32 discrete scale)
+    --    and exact non-zero integer argument assertions (18, 16, 255).
+    OrbitFrontlight._clearCache()
+    OrbitFrontlight._jni_bridge = nil
+    OrbitFrontlight._is_onyx_fn = function() return true end
+    local orig_is_android = Device.isAndroid
+    local orig_has_nat = Device.hasNaturalLight
+    local orig_android_mod = package.loaded["android"]
+    Device.isAndroid = function() return true end
+    Device.hasNaturalLight = function() return false end
+
+    local function forbidVariadic() error("variadic JNI forbidden on arm64") end
+    local channels = { [1] = 32, [2] = 0 } -- cold=1 (32/32), warm=2 (0/32)
+    local sys_vals = { screen_brightness = 18, screen_cold_brightness = 32, screen_warm_brightness = 0 }
+    local recorded_writes = {}
+    local static_ints = {}
+    local dc_methods = {
+        { name = "getLightValue", params = { "int" }, ret = "int", mods = 8 },
+        { name = "setLightValue", params = { "int", "int" }, ret = "boolean", mods = 8 },
+        { name = "getMaxLightValue", params = { "int" }, ret = "int", mods = 8 },
+    }
+    local dc_fields = {
+        { name = "LIGHT_TYPE_CTM_COLD", val = 1 },
+        { name = "LIGHT_TYPE_CTM_WARM", val = 2 },
+    }
+    local fake_env = {
+        ExceptionCheck = function() return 0 end,
+        ExceptionClear = function() end,
+        DeleteLocalRef = function() end,
+        NewGlobalRef = function(_, ref) return { global = true, ref = ref } end,
+        DeleteGlobalRef = function() end,
+        NewStringUTF = function(_, s) return { jstr = s } end,
+        GetStringUTFChars = function(_, j) return j.jstr end,
+        ReleaseStringUTFChars = function() end,
+        GetArrayLength = function(_, arr) return #arr end,
+        GetObjectArrayElement = function(_, arr, i) return arr[i + 1] end,
+        GetObjectClass = function(_, obj) return { cls_of = obj } end,
+        GetMethodID = function(_, _cls, name) return { m = name } end,
+        GetStaticMethodID = function(_, _cls, name) return { m = "static_" .. name } end,
+        GetStaticFieldID = function(_, _cls, name) return { f = name } end,
+        GetStaticIntField = function(_, _cls, fid)
+            for _, fd in ipairs(dc_fields) do
+                if fd.name == fid.f then return fd.val end
+            end
+            return 0
+        end,
+        FromReflectedMethod = function(_, m_obj) return { m = "ref_" .. m_obj.name } end,
+        CallObjectMethod = forbidVariadic,
+        CallBooleanMethod = forbidVariadic,
+        CallIntMethod = forbidVariadic,
+        CallVoidMethod = forbidVariadic,
+        CallStaticObjectMethod = forbidVariadic,
+        CallStaticBooleanMethod = forbidVariadic,
+        CallStaticIntMethod = forbidVariadic,
+        CallStaticVoidMethod = forbidVariadic,
+        CallObjectMethodA = function(_, target, mid, jargs)
+            if mid.m == "getClassLoader" then return { loader = true } end
+            if mid.m == "loadClass" then return { java_class = jargs[0].l.jstr } end
+            if mid.m == "getContentResolver" then return { cr = true } end
+            if mid.m == "getMethods" then return dc_methods end
+            if mid.m == "getDeclaredMethods" then return {} end
+            if mid.m == "getDeclaredFields" then return dc_fields end
+            if mid.m == "getName" then
+                if type(target) == "string" then return { jstr = target } end
+                return { jstr = target.name }
+            end
+            if mid.m == "getParameterTypes" then return target.params end
+            if mid.m == "getReturnType" then return { name = target.ret } end
+            return nil
+        end,
+        CallIntMethodA = function(_, target, mid)
+            if mid.m == "getModifiers" then return target.mods or 0 end
+            return 0
+        end,
+        CallStaticIntMethodA = function(_, _cls, mid, jargs)
+            if mid.m == "ref_getMaxLightValue" then
+                table.insert(static_ints, jargs[0].i)
+                return 32
+            elseif mid.m == "ref_getLightValue" then
+                local ch = jargs[0].i
+                table.insert(static_ints, ch)
+                return channels[ch] or 0
+            elseif mid.m == "static_getInt" then
+                local key = jargs[1].l.jstr
+                return sys_vals[key] or jargs[2].i
+            end
+            return 0
+        end,
+        CallStaticBooleanMethodA = function(_, _cls, mid, jargs)
+            if mid.m == "ref_setLightValue" then
+                local ch = jargs[0].i
+                local val = jargs[1].i
+                channels[ch] = val
+                table.insert(recorded_writes, { ch = ch, val = val })
+                return 1
+            elseif mid.m == "static_canWrite" then
+                return 1
+            elseif mid.m == "static_putInt" then
+                sys_vals[jargs[1].l.jstr] = jargs[2].i
+                return 1
+            end
+            return 0
+        end,
+    }
+    package.loaded["android"] = {
+        app = { activity = { vm = {}, clazz = { activity = true } } },
+        prop = { manufacturer = "Onyx", model = "Tab Mini C" },
+        jni = {
+            context = function(_, _vm, fn)
+                return fn({ env = { [0] = fake_env } })
+            end,
+        },
+    }
+
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:setSetting("frontlight_driver", "auto")
+    OrbitFrontlight._hidden_api_probe = function()
+        return { policy = 1, dc_unlocked = true, can_write_settings = true }
+    end
+    local st = OrbitFrontlight.getState(ui, plugin)
+    eq(st.driver, "onyx_direct", "auto selects onyx_direct when DeviceController exposes CTM channels")
+    eq(st.brightness_pct, 100, "discrete 32/32 reads as 100% (not 13%)")
+    eq(st.warmth_pct, 0)
+    truthy(#static_ints >= 2, "CallStaticIntMethodA invoked with jvalue[].i")
+    -- Setting brightness to 50% on discrete 0..32 scale writes 16 (non-zero!).
+    eq(OrbitFrontlight.setBrightnessPct(ui, plugin, 50), true)
+    eq(channels[1], 16, "50% brightness on 0..32 scale wrote 16 cold via CallStaticBooleanMethodA")
+    eq(channels[2], 0, "0% warmth wrote 0 warm")
+    -- Setting brightness=100%, warmth=50% writes 16+16=32.
+    eq(OrbitFrontlight.setWarmthPct(ui, plugin, 50), true)
+    eq(OrbitFrontlight.setBrightnessPct(ui, plugin, 100), true)
+    eq(channels[1], 16, "100%/50% mix cold=16")
+    eq(channels[2], 16, "100%/50% mix warm=16")
+
+    -- Verify Diagnostics InfoMessage opens cleanly with driver + policy + Settings.System values.
+    clearLog()
+    local diag = OrbitFrontlight.showDiagnostics(ui, plugin)
+    truthy(type(diag) == "string" and diag:find("onyx_direct", 1, true) ~= nil, "diagnostics names active driver")
+    truthy(diag:find("hidden_api_policy", 1, true) ~= nil, "diagnostics reports hidden_api_policy")
+    truthy(diag:find("screen_brightness", 1, true) ~= nil, "diagnostics reports Settings.System")
+    truthy(diag:find("LIGHT_TYPE_CTM_COLD", 1, true) ~= nil, "diagnostics reports LIGHT_TYPE_* fields")
+
+    -- Verify slider track coordinate mapping with non-zero screen offset (track.dimen.x = 140).
+    local tracks = {}
+    local sw = Theme.sliderRow{
+        w = 400, label = "Brightness", value_text = "50%", frac = 0.5,
+        palette = Theme.palette(), hits = {}, tracks = tracks, kind = "brightness",
+        on_minus = { kind = "m" }, on_plus = { kind = "p" }, on_track = { kind = "t" },
+    }
+    sw:getSize()
+    local tw = tracks.brightness
+    local r = tw.knob_outer_r
+    tw.dimen = { x = 140, y = 200, w = tw.width, h = tw.height }
+    eq(OrbitFrontlight.pctFromTrackPos(tw, 140 + r), 0, "offset track left maps to 0%")
+    eq(OrbitFrontlight.pctFromTrackPos(tw, 140 + tw.width / 2), 50, "offset track center maps to 50%")
+    eq(OrbitFrontlight.pctFromTrackPos(tw, 140 + tw.width - r), 100, "offset track right maps to 100%")
+
+    -- Cleanup globals.
+    OrbitFrontlight._hidden_api_probe = nil
+    OrbitFrontlight._jni_bridge = nil
+    OrbitFrontlight._is_onyx_fn = nil
+    OrbitFrontlight._clearCache()
+    Device.isAndroid = orig_is_android
+    Device.hasNaturalLight = orig_has_nat
+    package.loaded["android"] = orig_android_mod
     eq(gsettings_writes, 0)
 end)
 

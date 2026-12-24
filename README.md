@@ -37,7 +37,7 @@ When using **`Top`** or **`Top & Bottom`** status-bar mode (`Settings → OrbitR
 
 ### Onyx Boox Frontlight (Android JNI Note)
 
-On Onyx Boox devices where stock KOReader falls back to Android's generic light driver, **`Frontlight driver = Auto`** checks `hidden_api_policy` / `DeviceController` reflection and probes warmth-capable Onyx controllers (`OnyxCtmController` → `OnyxSdkLightsController` → `OnyxWarmthController` → `OnyxAdbLightsController`, skipping legacy cold-only `OnyxColorController`). If Android blocks reflective access via hidden-API policy, run this once over ADB via USB and restart KOReader:
+On Onyx Boox devices where stock KOReader falls back to Android's generic light driver, **`Frontlight driver = Auto`** checks `hidden_api_policy` and uses arm64-safe non-variadic `Call*MethodA` / `jvalue` JNI calls to probe **`Boox Direct CTM (mixed)`** (`onyx_direct`, mixing dual Cold+Warm LED channels so `32 + 223 = 255` reads as `100%` Brightness / `87%` Warmth) followed by `OnyxCtmController` → `OnyxSdkLightsController` → `OnyxWarmthController` → `OnyxAdbLightsController` (skipping legacy cold-only `OnyxColorController`). Use **`OrbitReader Settings → Frontlight diagnostics…`** to inspect live driver values. If Android blocks reflective access via hidden-API policy, run this once over ADB via USB and restart KOReader:
 
 ```bash
 adb shell settings put global hidden_api_policy 1

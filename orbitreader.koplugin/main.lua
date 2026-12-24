@@ -1183,12 +1183,22 @@ function OrbitReader:addToMainMenu(menu_items)
                 sub_item_table = {
                     radio("frontlight_driver", "auto", _("Auto")),
                     radio("frontlight_driver", "powerd", _("KOReader native")),
+                    radio("frontlight_driver", "onyx_direct", _("Boox Direct CTM (mixed)")),
                     radio("frontlight_driver", "onyx_ctm", _("Boox Onyx CTM (JNI)")),
-                    radio("frontlight_driver", "onyx_sdk", _("Boox Onyx SDK (JNI)")),
+                    radio("frontlight_driver", "onyx_sdk", _("Boox Onyx SDK (raw)")),
                     radio("frontlight_driver", "onyx_warmth", _("Boox Onyx Warmth (JNI)")),
                     radio("frontlight_driver", "onyx_color", _("Boox Nova 3 Color (legacy cold-only)")),
                     radio("frontlight_driver", "off", _("Hide frontlight controls")),
                 },
+            },
+            {
+                text = _("Frontlight diagnostics…"),
+                callback = function()
+                    local Fl = loadModule("orbit_frontlight")
+                    if Fl and Fl.showDiagnostics then
+                        Fl.showDiagnostics(plugin.ui, plugin)
+                    end
+                end,
             },
             toggle("sys_menu", _("System & reader menu sheet"),
                 _("Replaces KOReader's top menu with a 3-tab BookOrbit sheet (Book · Device · System). Turn off to restore the stock menu."),
