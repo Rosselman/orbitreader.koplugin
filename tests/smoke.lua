@@ -1751,10 +1751,10 @@ end
 print("orbitreader smoke suite")
 
 -- ---------------------------------------------------------------- meta & guard
-test("Meta: _meta.lua exposes name and v1.3.0 version", function()
+test("Meta: _meta.lua exposes name and v1.3.1 version", function()
     local meta = dofile("orbitreader.koplugin/_meta.lua")
     eq(meta.name, "orbitreader")
-    eq(meta.version, "1.3.0")
+    eq(meta.version, "1.3.1")
     truthy(type(meta.fullname) == "string" and meta.fullname ~= "")
     truthy(type(meta.description) == "string" and meta.description ~= "")
 end)
@@ -4289,12 +4289,14 @@ test("SysMenu: Book/Device/System tabs, one-shot setUpdateItemTable & full touch
     eq(count("set_update_item_table"), 1, "never called while tab_item_table non-nil")
     sm:paintTo(newBB(), 0, 0)
 
-    -- Deduplicated SysMenu opens on Device tab by default, with NO BookOrbit/HUD duplicates or Stock Menu.
+    -- Deduplicated SysMenu opens on Device tab by default, with restored BookOrbit pill bar
+    -- and NO header search icon, NO Stock Menu, and NO duplicated HUD Book rows.
     eq(sm.active_tab, 2, "SysMenu defaults to Device tab")
+    local has_bo_dash = false
     for _, h in ipairs(sm.hits) do
         local a = h.action
         if a then
-            truthy(a.kind ~= "bo_dashboard" and a.kind ~= "bo_thisbook" and a.kind ~= "bo_sync", "no duplicate BookOrbit pills")
+            if a.kind == "bo_dashboard" then has_bo_dash = true end
             truthy(a.kind ~= "header_search", "no duplicate header search icon")
             if a.kind == "curated" then
                 truthy(a.label ~= "Stock Menu…" and a.label ~= "Typography & Style"
@@ -4303,6 +4305,7 @@ test("SysMenu: Book/Device/System tabs, one-shot setUpdateItemTable & full touch
             end
         end
     end
+    truthy(has_bo_dash, "← BookOrbit pill button restored in OrbitSysMenu")
 
     -- Overlay Row 1 exposes compact Sync pill when BookOrbit is available.
     OrbitSysMenu.close(ui)
@@ -4927,19 +4930,21 @@ test("OrbitSysMenu: top-hung geometry, scrim lifecycle, header search & BookOrbi
     truthy(not UIManager:isWidgetShown(sm), "north closes")
     eq(activeCopiedBBCount(), 0, "scrim freed on close")
 
-    -- Header search button & duplicate BookOrbit pills are removed; closing dirties full screen.
+    -- Header search button removed; ← BookOrbit pill present; closing dirties full screen with flashui.
     ui.menu:onShowMenu()
     sm = OrbitSysMenu.current(ui)
     sm:paintTo(newBB(), 0, 0)
+    local saw_bo = false
     for _, h in ipairs(sm.hits) do
         local k = h.action and h.action.kind
-        truthy(k ~= "header_search" and k ~= "bo_dashboard" and k ~= "bo_thisbook" and k ~= "bo_sync",
-            "removed duplicate action: " .. tostring(k))
+        truthy(k ~= "header_search", "removed duplicate header search")
+        if k == "bo_dashboard" then saw_bo = true end
     end
+    truthy(saw_bo, "← BookOrbit pill present on top-hung SysMenu")
     clearLog()
     sm:close()
     local d = last("dirty")
-    truthy(d and d[1] == ui and d[3] == nil, "closing top-hung menu dirties full screen cleanly")
+    truthy(d and d[1] == "all" and d[2] == "flashui", "closing top-hung menu triggers flashui full refresh")
     -- When _bookRows() is empty, SysMenu collapses cleanly to Device | System.
     local saved_tabs = ui.menu.tab_item_table
     ui.menu.tab_item_table = { { id = "setting", { id = "screen_rotation", text = "Rotation", callback = function() end } } }
@@ -5388,6 +5393,203 @@ test("Updater: passive 24h auto_check_updates skips when offline or checked rece
     OrbitUpdater._http_get = nil
     package.loaded["rapidjson"] = orig_rj
     nm.isOnline = nil
+end)
+
+test("v1.3.1: ClassLoader.loadClass OnyxColor JNI, clamped slider thumb, no raw stack traces, SysMenu pill grid & flashui", function()
+    reset()
+    -- 1. Clamped slider thumb stays strictly inside [thumb_r, track_w - thumb_r] at 0% and 100%.
+    local drawn_rounded = {}
+    local bb_s = newBB()
+    function bb_s:paintRoundedRect(x, y, w, h, c, r)
+        table.insert(drawn_rounded, { x = x, y = y, w = w, h = h, c = c, r = r })
+    end
+    local tracks = {}
+    local slider_w = Theme.sliderRow{
+        w = 400, label = "Brightness", value_text = "0%", frac = 0,
+        palette = Theme.palette(), hits = {}, tracks = tracks, kind = "brightness",
+        on_minus = { kind = "m" }, on_plus = { kind = "p" }, on_track = { kind = "t" },
+    }
+    slider_w:getSize()
+    local tw = tracks.brightness
+    local r = tw.knob_outer_r
+    truthy(r and r > 0, "sliderRow records knob_outer_r")
+    -- Test 0%
+    drawn_rounded = {}
+    tw.opts.frac = 0
+    tw:paintTo(bb_s, 100, 50)
+    local halo0 = drawn_rounded[#drawn_rounded - 1]
+    truthy(halo0.x >= 100, "0% thumb halo left edge >= track x")
+    -- Test 100%
+    drawn_rounded = {}
+    tw.opts.frac = 1
+    tw:paintTo(bb_s, 100, 50)
+    local halo1 = drawn_rounded[#drawn_rounded - 1]
+    truthy(halo1.x + halo1.w <= 100 + tw.width, "100% thumb halo right edge <= track right")
+    -- Inverse tap mapping at outer thumb centers yields 0% and 100%.
+    eq(OrbitFrontlight.pctFromTrackPos(tw, 100 + r), 0)
+    eq(OrbitFrontlight.pctFromTrackPos(tw, 100 + tw.width - r), 100)
+
+    -- 2. ClassLoader.loadClass JNI path with dot-separated OnyxColorController,
+    --    NewGlobalRef, DeleteLocalRef, ExceptionCheck/Clear & dynamic (Activity, int) signature.
+    OrbitFrontlight._clearCache()
+    OrbitFrontlight._jni_bridge = nil
+    OrbitFrontlight._is_onyx_fn = function() return true end
+    local orig_is_android = Device.isAndroid
+    local orig_has_nat = Device.hasNaturalLight
+    local orig_android_mod = package.loaded["android"]
+    Device.isAndroid = function() return true end
+    Device.hasNaturalLight = function() return false end -- simulate GenericController lacking warmth
+
+    local jni_log = { loaded = {}, global_refs = 0, local_dels = 0, ex_clears = 0, set_b = nil, set_w = nil }
+    local pending_ex = false
+    local fake_env = {
+        ExceptionCheck = function() return pending_ex and 1 or 0 end,
+        ExceptionClear = function() pending_ex = false; jni_log.ex_clears = jni_log.ex_clears + 1 end,
+        DeleteLocalRef = function(_, ref) if ref then jni_log.local_dels = jni_log.local_dels + 1 end end,
+        NewGlobalRef = function(_, ref) jni_log.global_refs = jni_log.global_refs + 1; return { global = true, ref = ref } end,
+        DeleteGlobalRef = function() end,
+        NewStringUTF = function(_, s) return { jstr = s } end,
+        GetStringUTFChars = function(_, j) return j.jstr end,
+        ReleaseStringUTFChars = function() end,
+        GetArrayLength = function(_, arr) return #arr end,
+        GetObjectArrayElement = function(_, arr, i) return arr[i + 1] end,
+        GetObjectClass = function(_, obj) return { cls_of = obj } end,
+        GetMethodID = function(_, cls, name, sig)
+            if name == "loadClass" then return { m = "loadClass", sig = sig } end
+            if name == "getMethods" then return { m = "getMethods" } end
+            if name == "getName" then return { m = "getName" } end
+            if name == "getParameterTypes" then return { m = "getParameterTypes" } end
+            if name == "<init>" and sig == "()V" then return { m = "init" } end
+            if name == "hasWarmth" and sig == "()Z" then return { m = "hasWarmth" } end
+            if name == "getMinBrightness" and sig == "()I" then return { m = "minB" } end
+            if name == "getMaxBrightness" and sig == "()I" then return { m = "maxB" } end
+            if name == "getMinWarmth" and sig == "()I" then return { m = "minW" } end
+            if name == "getMaxWarmth" and sig == "()I" then return { m = "maxW" } end
+            if name == "getBrightness" and sig == "(Landroid/app/Activity;)I" then return { m = "getB_act" } end
+            if name == "setBrightness" and sig == "(Landroid/app/Activity;I)V" then return { m = "setB_act" } end
+            if name == "getWarmth" and sig == "()I" then return { m = "getW" } end
+            if name == "setWarmth" and sig == "(I)V" then return { m = "setW" } end
+            -- Simulate a JNI NoSuchMethodException when probing non-matching signature.
+            pending_ex = true
+            return nil
+        end,
+        NewObject = function(_, cls) return { instance = cls } end,
+        CallObjectMethod = function(_, target, mid, arg)
+            if mid.m == "loadClass" then
+                table.insert(jni_log.loaded, arg.jstr)
+                return { java_class = arg.jstr }
+            elseif mid.m == "getMethods" then
+                return {
+                    { name = "getBrightness", params = { "Activity" } },
+                    { name = "setBrightness", params = { "Activity", "int" } },
+                    { name = "getWarmth", params = {} },
+                    { name = "setWarmth", params = { "int" } },
+                }
+            elseif mid.m == "getName" then
+                return { jstr = target.name }
+            elseif mid.m == "getParameterTypes" then
+                return target.params
+            end
+            return nil
+        end,
+        CallBooleanMethod = function(_, _, mid)
+            if mid.m == "hasWarmth" then return 1 end
+            return 0
+        end,
+        CallIntMethod = function(_, _, mid)
+            if mid.m == "minB" or mid.m == "minW" then return 0 end
+            if mid.m == "maxB" or mid.m == "maxW" then return 255 end
+            if mid.m == "getB_act" then return 128 end
+            if mid.m == "getW" then return 64 end
+            return 0
+        end,
+        CallVoidMethod = function(_, _, mid, a1, a2)
+            if mid.m == "setB_act" then jni_log.set_b = a2 end
+            if mid.m == "setW" then jni_log.set_w = a1 end
+        end,
+    }
+    package.loaded["android"] = {
+        app = { activity = { vm = {}, clazz = { activity = true } } },
+        prop = { manufacturer = "Onyx", model = "Tab Mini C" },
+        jni = {
+            context = function(_, _vm, fn)
+                return fn({
+                    env = { [0] = fake_env },
+                    callObjectMethod = function(_, _obj, name)
+                        if name == "getClassLoader" then return { loader = true } end
+                        return nil
+                    end,
+                })
+            end,
+        },
+    }
+
+    local ui = makeUI()
+    local plugin = newPlugin(ui)
+    plugin:setSetting("frontlight_driver", "auto")
+    local st = OrbitFrontlight.getState(ui, plugin)
+    eq(jni_log.loaded[1], "org.koreader.launcher.device.lights.OnyxColorController", "dot-separated OnyxColorController loaded first in auto mode")
+    truthy(jni_log.global_refs >= 2, "class and instance promoted to global refs")
+    truthy(jni_log.local_dels >= 2, "temporary local refs deleted")
+    eq(st.driver, "onyx_color", "auto mode unified onto onyx_color")
+    truthy(st.available and st.has_warmth, "warmth unlocked via OnyxColorController")
+    eq(OrbitFrontlight.setBrightnessPct(ui, plugin, 50), true)
+    eq(jni_log.set_b, 128, "(Activity, int) signature called cleanly")
+    eq(OrbitFrontlight.setWarmthPct(ui, plugin, 100), true)
+    eq(jni_log.set_w, 255, "(int) signature called cleanly")
+
+    -- 3. Zero raw Lua stack traces or `.lua:` paths appear in rendered Frontlight card.
+    OrbitFrontlight._clearCache()
+    OrbitFrontlight._jni_bridge = function() return nil, "...orbit_frontlight.lua:249: attempt to call method 'findClass'" end
+    plugin:setSetting("frontlight_driver", "onyx_color")
+    clearLog()
+    local fl_card = OrbitFrontlight.buildInlineCard(ui, plugin, 400, Theme.palette(), {}, {})
+    if fl_card then fl_card:paintTo(newBB(), 0, 0) end
+    for _, e in ipairs(log) do
+        if e.kind == "text" then
+            truthy(not tostring(e[1]):find("%.lua:", 1, false), "no raw Lua path in UI: " .. tostring(e[1]))
+        end
+    end
+
+    -- Restore globals.
+    OrbitFrontlight._jni_bridge = nil
+    OrbitFrontlight._is_onyx_fn = nil
+    OrbitFrontlight._clearCache()
+    Device.isAndroid = orig_is_android
+    Device.hasNaturalLight = orig_has_nat
+    package.loaded["android"] = orig_android_mod
+
+    -- 4. OrbitSysMenu Device tab renders pill grid with zero checkboxes + active/inactive inversion
+    --    and OrbitOverlay -> Menu triggers flashui refresh.
+    plugin:setSetting("frontlight_driver", "auto")
+    plugin:onReaderReady()
+    local ov = openOverlay(ui, plugin)
+    clearLog()
+    ov:onOrbitTap(nil, { pos = hitCenter(ov, "menu") })
+    local saw_flash = false
+    for _, e in ipairs(log) do
+        if e.kind == "dirty" and e[1] == "all" and e[2] == "flashui" then saw_flash = true end
+    end
+    truthy(saw_flash, "Overlay -> Menu triggered flashui refresh")
+    local sm = OrbitSysMenu.current(ui)
+    truthy(sm ~= nil)
+    clearLog()
+    sm:paintTo(newBB(), 0, 0)
+    local has_night_pill, has_wifi_pill, has_bo = false, false, false
+    for _, h in ipairs(sm.hits) do
+        local a = h.action
+        if a and a.kind == "bo_dashboard" then has_bo = true end
+        if a and a.kind == "curated" and a.label == "Night Mode" then has_night_pill = true end
+        if a and a.kind == "curated" and a.label == "Wi-Fi" then has_wifi_pill = true end
+    end
+    for _, e in ipairs(log) do
+        if e.kind == "text" then
+            truthy(tostring(e[1]) ~= "☑" and tostring(e[1]) ~= "☐", "no square checkbox glyph on Device tab")
+        end
+    end
+    truthy(has_bo and has_night_pill and has_wifi_pill, "Device pill grid + BookOrbit pill present")
+    sm:close()
+    eq(gsettings_writes, 0)
 end)
 
 -- ------------------------------------------------------------- lifecycle

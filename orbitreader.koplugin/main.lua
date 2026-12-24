@@ -1183,8 +1183,9 @@ function OrbitReader:addToMainMenu(menu_items)
                 sub_item_table = {
                     radio("frontlight_driver", "auto", _("Auto")),
                     radio("frontlight_driver", "powerd", _("KOReader native")),
-                    radio("frontlight_driver", "onyx_sdk", _("Boox Onyx SDK (JNI)")),
+                    radio("frontlight_driver", "onyx_color", _("Boox Onyx Color (JNI)")),
                     radio("frontlight_driver", "onyx_warmth", _("Boox Onyx Warmth (JNI)")),
+                    radio("frontlight_driver", "onyx_sdk", _("Boox Onyx SDK (JNI)")),
                     radio("frontlight_driver", "off", _("Hide frontlight controls")),
                 },
             },

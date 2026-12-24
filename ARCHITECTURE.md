@@ -436,8 +436,8 @@ flowchart TD
 | `orbit_toc.lua` | Instance-level `ui.toc.onShowToc` shadow with collapsible branches, handmade ToC support, and `Stock…` re-entry bypass | `OrbitToc.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.close(ui)` |
 | `orbit_bookmarks.lua` | Instance-level `ui.bookmark.onShowBookmark` shadow with exact dogear classification, pointer-identity mutations, and BookOrbit sync safety | `OrbitBookmarks.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.close(ui)`, `.classify(item)` |
 | `orbit_search.lua` | Instance-level `ui.search` shadows (`onShowFindAllResults`, `gotoResultsItem`, `onShowSearchDialog`, `searchText`) with $O(1)$ PTF snippets and bottom match steppers | `OrbitSearch.enable(ui, plugin)`, `.disable(ui)`, `.isEnabled(ui)`, `.close(ui)` |
-| `orbit_frontlight.lua` | Instance-level `ui.devicelistener.onShowFlDialog` shadow with interactive Brightness & Warmth sliders (`Theme.sliderRow`), selectable `frontlight_driver` (`auto` \| `powerd` \| `onyx_sdk` \| `onyx_warmth` \| `off`), and Onyx Android JNI reflection bridge | `OrbitFrontlight.enable`, `.disable`, `.open`, `.close`, `.buildInlineCard`, `.getState`, `.setBrightnessPct`, `.setWarmthPct`, `.toggle` |
-| `orbit_sysmenu.lua` | Deduplicated top-hung BookOrbit menu (`Book · Device · System`, collapsing to `Device · System` when `Book` is empty; opens on `Device` with inline Frontlight sliders) acting as a `touchmenu_instance`-compatible shim | `OrbitSysMenu.open(ui, plugin, tab_or_state)`, `.close(ui)`, `.current(ui)` |
+| `orbit_frontlight.lua` | Instance-level `ui.devicelistener.onShowFlDialog` shadow with clamped interactive Brightness & Warmth sliders (`Theme.sliderRow`), selectable `frontlight_driver` (`auto` \| `powerd` \| `onyx_color` \| `onyx_warmth` \| `onyx_sdk` \| `off`), and Activity ClassLoader JNI reflection bridge (`OnyxColorController` → `OnyxWarmthController` → `OnyxSdkLightsController` → `android.onyx.hardware.DeviceController`) | `OrbitFrontlight.enable`, `.disable`, `.open`, `.close`, `.buildInlineCard`, `.getState`, `.setBrightnessPct`, `.setWarmthPct`, `.toggle` |
+| `orbit_sysmenu.lua` | Deduplicated top-hung BookOrbit menu (`Device · System`, showing `Book` only when non-HUD utilities exist; opens on `Device` with restored `← BookOrbit` action bar, inline Frontlight sliders, and 2-column BookOrbit pill button grids with zero checkboxes) | `OrbitSysMenu.open(ui, plugin, tab_or_state)`, `.close(ui)`, `.current(ui)` |
 | `orbit_updater.lua` | Native GitHub Release OTA updater (`SHA256SUMS.txt` via `ffi/sha2`, pure-FFI `Archiver.Reader`, atomic swap + rollback, `UIManager:askForRestart`) | `OrbitUpdater.compareVersions`, `.httpsGet`, `.checkForUpdates`, `.installRelease`, `.extractAndSwap`, `.maybeAutoCheck` |
 | `icons/` | Stroke SVGs (`stroke="#000000"`, `fill="none"`) referenced as `orbit.<name>`. Config tabs keep KOReader's `appbar.*` icons. | — |
 
@@ -469,7 +469,7 @@ flowchart TD
 | `bookmarks_filter` | `"all"` | Persisted browser filter (`all` \| `highlight` \| `note` \| `bookmark`) |
 | `bookmarks_sort` | `"book"` | Persisted browser sort (`book` \| `recent`) |
 | `frontlight_card` | true | Replace frontlight dialog via `ui.devicelistener` (`orbit_frontlight`) |
-| `frontlight_driver` | `"auto"` | Light backend (`auto` \| `powerd` \| `onyx_sdk` \| `onyx_warmth` \| `off`) |
+| `frontlight_driver` | `"auto"` | Light backend (`auto` \| `powerd` \| `onyx_color` \| `onyx_warmth` \| `onyx_sdk` \| `off`) |
 | `sys_menu` | true | Replace `ReaderMenu` / `TouchMenu` (`orbit_sysmenu`) |
 | `client_mode` | true | Route `Home` and end-of-book `File browser` to BookOrbit when available |
 | `auto_check_updates` | false | Passive 24h GitHub Release check when already online (no Wi-Fi prompt) |

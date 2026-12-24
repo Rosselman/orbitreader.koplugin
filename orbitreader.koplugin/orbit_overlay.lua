@@ -591,6 +591,7 @@ function OrbitOverlay:onAction(action, pos)
     elseif kind == "menu" then
         self:closeAnd(function()
             if ui.menu then ui.menu:onShowMenu() end
+            UIManager:setDirty("all", "flashui")
         end)
     end
 end

@@ -4,11 +4,14 @@ orbit_frontlight: BookOrbit-styled Brightness & Warmth sliders + driver bridge.
 Supports:
   * "auto" (default): native KOReader PowerD when available; on Onyx Android
     devices where stock PowerD reports no frontlight/warmth (GenericController
-    fallback), safely probes KOReader's bundled OnyxSdkLightsController /
-    OnyxWarmthController via JNI reflection.
+    fallback), safely probes KOReader's bundled OnyxColorController ->
+    OnyxWarmthController -> OnyxSdkLightsController (plus direct
+    android.onyx.hardware.DeviceController fallback) via Activity ClassLoader
+    JNI reflection.
   * "powerd": native KOReader PowerD only.
-  * "onyx_sdk": force org.koreader.launcher.device.lights.OnyxSdkLightsController.
+  * "onyx_color": force org.koreader.launcher.device.lights.OnyxColorController.
   * "onyx_warmth": force org.koreader.launcher.device.lights.OnyxWarmthController.
+  * "onyx_sdk": force org.koreader.launcher.device.lights.OnyxSdkLightsController.
   * "off": hide frontlight controls from OrbitOverlay and OrbitSysMenu.
 
 Shadows `ui.devicelistener.onShowFlDialog` strictly at the instance level
@@ -46,11 +49,14 @@ OrbitFrontlight._jni_bridge = nil -- function(class_key) -> controller table | n
 OrbitFrontlight._is_onyx_fn = nil -- function() -> boolean
 
 local ONYX_CLASSES = {
-    onyx_sdk = "org.koreader.launcher.device.lights.OnyxSdkLightsController",
+    onyx_color = "org.koreader.launcher.device.lights.OnyxColorController",
     onyx_warmth = "org.koreader.launcher.device.lights.OnyxWarmthController",
+    onyx_sdk = "org.koreader.launcher.device.lights.OnyxSdkLightsController",
 }
+local ONYX_AUTO_ORDER = { "onyx_color", "onyx_warmth", "onyx_sdk" }
+local ONYX_DEVICE_CONTROLLER = "android.onyx.hardware.DeviceController"
 
-local HIDDEN_API_HINT = _("Boox light access blocked: run adb shell settings put global hidden_api_policy 1 and restart KOReader.")
+local HIDDEN_API_HINT = _('Run "adb shell settings put global hidden_api_policy 1" to unlock Boox warmth.')
 
 local states = setmetatable({}, { __mode = "k" })
 local open_cards = setmetatable({}, { __mode = "k" })
@@ -227,9 +233,206 @@ local function isHiddenApiError(err)
         or s:find("classnotfound", 1, true) ~= nil
 end
 
---- Reflectively binds KOReader's bundled Android LightsInterface implementation
---- (`OnyxSdkLightsController` / `OnyxWarmthController`) so signatures always match
---- the installed APK. Never raises uncaught errors.
+local function clearPendingException(jni)
+    local env = jni and jni.env and jni.env[0]
+    if env and env.ExceptionCheck and env.ExceptionClear then
+        local ok, has_ex = pcall(env.ExceptionCheck, jni.env)
+        if ok and has_ex and has_ex ~= 0 then
+            pcall(env.ExceptionClear, jni.env)
+            return true
+        end
+    end
+    return false
+end
+
+local function deleteLocalRef(jni, ref)
+    local env = jni and jni.env and jni.env[0]
+    if env and env.DeleteLocalRef and ref ~= nil then
+        pcall(env.DeleteLocalRef, jni.env, ref)
+    end
+end
+
+local function loadClassWithActivityLoader(jni, activity_clazz, dot_class_name)
+    local env = jni and jni.env and jni.env[0]
+    if not (env and activity_clazz) then return nil, "jni env unavailable" end
+    local loader = nil
+    if type(jni.callObjectMethod) == "function" then
+        local ok_l, res = pcall(jni.callObjectMethod, jni, activity_clazz, "getClassLoader", "()Ljava/lang/ClassLoader;")
+        if ok_l then loader = res end
+    elseif env.GetObjectClass and env.GetMethodID and env.CallObjectMethod then
+        local act_cls = env.GetObjectClass(jni.env, activity_clazz)
+        local mid_gl = act_cls and env.GetMethodID(jni.env, act_cls, "getClassLoader", "()Ljava/lang/ClassLoader;")
+        if mid_gl then loader = env.CallObjectMethod(jni.env, activity_clazz, mid_gl) end
+        deleteLocalRef(jni, act_cls)
+    end
+    if clearPendingException(jni) or not loader then
+        deleteLocalRef(jni, loader)
+        return nil, "getClassLoader failed"
+    end
+    local loader_cls = env.GetObjectClass and env.GetObjectClass(jni.env, loader) or nil
+    local mid_load = loader_cls and env.GetMethodID
+        and env.GetMethodID(jni.env, loader_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;")
+        or nil
+    deleteLocalRef(jni, loader_cls)
+    if clearPendingException(jni) or not mid_load then
+        deleteLocalRef(jni, loader)
+        return nil, "loadClass method unavailable"
+    end
+    local jstr = env.NewStringUTF and env.NewStringUTF(jni.env, dot_class_name) or nil
+    if clearPendingException(jni) or not jstr then
+        deleteLocalRef(jni, loader)
+        return nil, "NewStringUTF failed"
+    end
+    local loaded_cls = env.CallObjectMethod(jni.env, loader, mid_load, jstr)
+    deleteLocalRef(jni, jstr)
+    deleteLocalRef(jni, loader)
+    if clearPendingException(jni) or not loaded_cls then
+        deleteLocalRef(jni, loaded_cls)
+        return nil, "ClassNotFound: " .. dot_class_name
+    end
+    local global_cls = loaded_cls
+    if env.NewGlobalRef then
+        local gref = env.NewGlobalRef(jni.env, loaded_cls)
+        deleteLocalRef(jni, loaded_cls)
+        if clearPendingException(jni) or not gref then
+            return nil, "NewGlobalRef failed"
+        end
+        global_cls = gref
+    end
+    return global_cls, nil
+end
+
+--- Reflectively reads method name -> { param_count = N, is_static = bool }
+--- from a Java Class via `Class.getMethods()`, avoiding blind JNI signature guesses.
+local function inspectClassMethods(jni, cls)
+    local env = jni and jni.env and jni.env[0]
+    local methods = {}
+    if not (env and env.GetObjectClass and env.GetMethodID and env.CallObjectMethod
+        and env.GetArrayLength and env.GetObjectArrayElement) then
+        return methods
+    end
+    local ok = pcall(function()
+        local cls_cls = env.GetObjectClass(jni.env, cls)
+        local mid_gm = cls_cls and env.GetMethodID(jni.env, cls_cls, "getMethods", "()[Ljava/lang/reflect/Method;")
+        deleteLocalRef(jni, cls_cls)
+        if clearPendingException(jni) or not mid_gm then return end
+        local arr = env.CallObjectMethod(jni.env, cls, mid_gm)
+        if clearPendingException(jni) or not arr then return end
+        local count = tonumber(env.GetArrayLength(jni.env, arr)) or 0
+        for i = 0, count - 1 do
+            local m_obj = env.GetObjectArrayElement(jni.env, arr, i)
+            if clearPendingException(jni) then break end
+            if m_obj then
+                local m_cls = env.GetObjectClass(jni.env, m_obj)
+                local mid_name = m_cls and env.GetMethodID(jni.env, m_cls, "getName", "()Ljava/lang/String;")
+                local mid_params = m_cls and env.GetMethodID(jni.env, m_cls, "getParameterTypes", "()[Ljava/lang/Class;")
+                deleteLocalRef(jni, m_cls)
+                if not clearPendingException(jni) and mid_name and mid_params then
+                    local jname = env.CallObjectMethod(jni.env, m_obj, mid_name)
+                    local params_arr = env.CallObjectMethod(jni.env, m_obj, mid_params)
+                    if not clearPendingException(jni) and jname and params_arr then
+                        local cname_ptr = env.GetStringUTFChars and env.GetStringUTFChars(jni.env, jname, nil)
+                        local mname = nil
+                        if cname_ptr then
+                            if type(cname_ptr) == "string" then
+                                mname = cname_ptr
+                            else
+                                local ok_f, ffi = pcall(require, "ffi")
+                                if ok_f and ffi and ffi.string then mname = ffi.string(cname_ptr) end
+                            end
+                            if env.ReleaseStringUTFChars then
+                                pcall(env.ReleaseStringUTFChars, jni.env, jname, cname_ptr)
+                            end
+                        end
+                        local pcount = tonumber(env.GetArrayLength(jni.env, params_arr)) or 0
+                        if mname then
+                            methods[mname] = methods[mname] or {}
+                            methods[mname][pcount] = true
+                        end
+                    end
+                    deleteLocalRef(jni, jname)
+                    deleteLocalRef(jni, params_arr)
+                else
+                    clearPendingException(jni)
+                end
+                deleteLocalRef(jni, m_obj)
+            end
+        end
+        deleteLocalRef(jni, arr)
+    end)
+    if not ok then clearPendingException(jni) end
+    return methods
+end
+
+local function createDeviceControllerFallback(jni, vm, android)
+    local cls, cls_err = loadClassWithActivityLoader(jni, android.app.activity.clazz, ONYX_DEVICE_CONTROLLER)
+    if not cls then return nil, cls_err end
+    local env = jni.env[0]
+    local methods = inspectClassMethods(jni, cls)
+    local has_get_fl = methods.getFrontLightBrightnessValue ~= nil or methods.getColdLightValue ~= nil
+    local has_set_fl = methods.setFrontLightBrightnessValue ~= nil or methods.setColdLightValue ~= nil
+    if not (has_get_fl and has_set_fl) then
+        if env.DeleteGlobalRef then pcall(env.DeleteGlobalRef, jni.env, cls) end
+        return nil, "DeviceController reflection methods unavailable"
+    end
+    local activity = android.app.activity.clazz
+    local get_b_name = methods.getFrontLightBrightnessValue and "getFrontLightBrightnessValue" or "getColdLightValue"
+    local set_b_name = methods.setFrontLightBrightnessValue and "setFrontLightBrightnessValue" or "setColdLightValue"
+    local get_w_name = methods.getWarmLightValue and "getWarmLightValue" or nil
+    local set_w_name = methods.setWarmLightValue and "setWarmLightValue" or nil
+
+    local function callStaticInt(mname)
+        local val = 0
+        android.jni:context(vm, function(j)
+            local e = j.env[0]
+            local sig = (methods[mname] and methods[mname][1]) and "(Landroid/content/Context;)I" or "()I"
+            local mid = e.GetStaticMethodID and e.GetStaticMethodID(j.env, cls, mname, sig)
+            if not clearPendingException(j) and mid then
+                if sig == "()I" then
+                    val = tonumber(e.CallStaticIntMethod(j.env, cls, mid)) or 0
+                else
+                    val = tonumber(e.CallStaticIntMethod(j.env, cls, mid, activity)) or 0
+                end
+                if clearPendingException(j) then val = 0 end
+            end
+        end)
+        return val
+    end
+
+    local function callStaticSetInt(mname, hw_val)
+        android.jni:context(vm, function(j)
+            local e = j.env[0]
+            local sig = (methods[mname] and methods[mname][2]) and "(Landroid/content/Context;I)Z" or "(I)Z"
+            local mid = e.GetStaticMethodID and e.GetStaticMethodID(j.env, cls, mname, sig)
+            if not clearPendingException(j) and mid then
+                if sig == "(I)Z" then
+                    e.CallStaticBooleanMethod(j.env, cls, mid, round(hw_val))
+                else
+                    e.CallStaticBooleanMethod(j.env, cls, mid, activity, round(hw_val))
+                end
+                clearPendingException(j)
+            end
+        end)
+    end
+
+    return {
+        name = "onyx_device_controller",
+        min_brightness = 0,
+        max_brightness = 255,
+        min_warmth = 0,
+        max_warmth = 255,
+        hasWarmth = function() return get_w_name ~= nil and set_w_name ~= nil end,
+        getBrightness = function() return callStaticInt(get_b_name) end,
+        setBrightness = function(_s, hw) callStaticSetInt(set_b_name, hw) end,
+        getWarmth = function() return get_w_name and callStaticInt(get_w_name) or 0 end,
+        setWarmth = function(_s, hw) if set_w_name then callStaticSetInt(set_w_name, hw) end end,
+    }, nil
+end
+
+--- Loads KOReader's bundled Android LightsInterface implementation through
+--- `android.app.activity.clazz`'s ClassLoader (never bootstrap FindClass or
+--- nonexistent `jni:findClass`), promotes refs via `NewGlobalRef`, clears
+--- pending JNI exceptions, and discovers method signatures dynamically.
 local function createAndroidJniController(class_key)
     local class_name = ONYX_CLASSES[class_key]
     if not class_name then return nil, "unknown onyx driver" end
@@ -243,65 +446,145 @@ local function createAndroidJniController(class_key)
 
     local ok_ctx, ctrl_or_err, err_out = pcall(function()
         local vm = android.app.activity.vm
-        local jni_cls_name = class_name:gsub("%.", "/")
+        local activity_clazz = android.app.activity.clazz
         local result_ctrl, result_err
         android.jni:context(vm, function(jni)
-            local cls = jni:findClass(jni_cls_name)
+            local env = jni.env[0]
+            local cls, cls_err = loadClassWithActivityLoader(jni, activity_clazz, class_name)
             if not cls then
-                result_err = "ClassNotFound: " .. class_name
+                result_err = cls_err
                 return
             end
-            local ctor = jni:getMethodID(cls, "<init>", "()V")
-            if not ctor then
+            local ctor = env.GetMethodID and env.GetMethodID(jni.env, cls, "<init>", "()V")
+            if clearPendingException(jni) or not ctor then
+                if env.DeleteGlobalRef then pcall(env.DeleteGlobalRef, jni.env, cls) end
                 result_err = "NoSuchMethod: <init>()V"
                 return
             end
-            local obj = jni.env[0].NewObject(jni.env, cls, ctor)
-            if obj == nil then
+            local obj = env.NewObject and env.NewObject(jni.env, cls, ctor)
+            if clearPendingException(jni) or obj == nil then
+                if env.DeleteGlobalRef then pcall(env.DeleteGlobalRef, jni.env, cls) end
                 result_err = "Failed to instantiate " .. class_name
                 return
             end
-            local gref = jni.env[0].NewGlobalRef(jni.env, obj)
+            local gref = obj
+            if env.NewGlobalRef then
+                gref = env.NewGlobalRef(jni.env, obj)
+                deleteLocalRef(jni, obj)
+                if clearPendingException(jni) or gref == nil then
+                    if env.DeleteGlobalRef then pcall(env.DeleteGlobalRef, jni.env, cls) end
+                    result_err = "NewGlobalRef failed for controller"
+                    return
+                end
+            end
 
-            -- Inspect LightsInterface methods reflectively.
+            -- Dynamically inspect available methods and parameter counts.
+            local methods = inspectClassMethods(jni, cls)
+
+            local function pickIntGetter(name)
+                local sigs = methods[name]
+                if sigs and sigs[1] then return "(Landroid/app/Activity;)I", true end
+                if sigs and sigs[0] then return "()I", false end
+                return nil, nil
+            end
+
+            local function pickIntSetter(name)
+                local sigs = methods[name]
+                if sigs and sigs[2] then return "(Landroid/app/Activity;I)V", true end
+                if sigs and sigs[1] then return "(I)V", false end
+                return nil, nil
+            end
+
             local function callInt(name, default)
-                local ok_m, v = pcall(function()
-                    local m = jni:getMethodID(cls, name, "()I")
-                    if not m then error("NoSuchMethod: " .. name) end
-                    return tonumber(jni.env[0].CallIntMethod(jni.env, gref, m))
-                end)
-                if ok_m and type(v) == "number" then return v end
-                return default
+                local sig, pass_act = pickIntGetter(name)
+                if not sig then
+                    -- Probe 0-arg then 1-arg directly if getMethods() returned empty.
+                    sig, pass_act = "()I", false
+                end
+                local m = env.GetMethodID and env.GetMethodID(jni.env, cls, name, sig)
+                if clearPendingException(jni) or not m then
+                    if not pass_act then
+                        m = env.GetMethodID and env.GetMethodID(jni.env, cls, name, "(Landroid/app/Activity;)I")
+                        if not clearPendingException(jni) and m then
+                            pass_act = true
+                        end
+                    end
+                end
+                if not m then return default end
+                local v
+                if pass_act then
+                    v = tonumber(env.CallIntMethod(jni.env, gref, m, activity_clazz))
+                else
+                    v = tonumber(env.CallIntMethod(jni.env, gref, m))
+                end
+                if clearPendingException(jni) or type(v) ~= "number" then return default end
+                return v
             end
 
             local function callBool(name, default)
-                local ok_m, v = pcall(function()
-                    local m = jni:getMethodID(cls, name, "()Z")
-                    if not m then error("NoSuchMethod: " .. name) end
-                    return jni.env[0].CallBooleanMethod(jni.env, gref, m) == 1
-                end)
-                if ok_m then return v end
-                return default
+                local m = env.GetMethodID and env.GetMethodID(jni.env, cls, name, "()Z")
+                if clearPendingException(jni) or not m then return default end
+                local v = env.CallBooleanMethod(jni.env, gref, m)
+                if clearPendingException(jni) then return default end
+                return v == 1 or v == true
             end
 
             local function makeIntSetter(name)
-                return function(activity_arg, val)
-                    local ok_m, set_err = pcall(function()
-                        android.jni:context(vm, function(j)
-                            local m = j:getMethodID(cls, name, "(Landroid/app/Activity;I)V")
-                            if m then
-                                j.env[0].CallVoidMethod(j.env, gref, m, activity_arg, val)
-                                return
+                local sig, pass_act = pickIntSetter(name)
+                return function(hw_val)
+                    android.jni:context(vm, function(j)
+                        local e = j.env[0]
+                        local use_sig, use_act = sig, pass_act
+                        local m = use_sig and e.GetMethodID and e.GetMethodID(j.env, cls, name, use_sig) or nil
+                        if clearPendingException(j) then m = nil end
+                        if not m and e.GetMethodID then
+                            m = e.GetMethodID(j.env, cls, name, "(Landroid/app/Activity;I)V")
+                            if not clearPendingException(j) and m then
+                                use_act = true
+                            else
+                                m = e.GetMethodID(j.env, cls, name, "(I)V")
+                                if not clearPendingException(j) and m then use_act = false else m = nil end
                             end
-                            local m1 = j:getMethodID(cls, name, "(I)V")
-                            if m1 then
-                                j.env[0].CallVoidMethod(j.env, gref, m1, val)
-                                return
-                            end
-                            error("NoSuchMethod: " .. name)
-                        end)
+                        end
+                        if not m then error("NoSuchMethod: " .. name, 0) end
+                        if use_act then
+                            e.CallVoidMethod(j.env, gref, m, activity_clazz, round(hw_val))
+                        else
+                            e.CallVoidMethod(j.env, gref, m, round(hw_val))
+                        end
+                        if clearPendingException(j) then error("JNI exception in " .. name, 0) end
                     end)
-                    if not ok_m then error(set_err, 0) end
+                end
+            end
+
+            local function makeIntGetter(name)
+                local sig, pass_act = pickIntGetter(name)
+                return function()
+                    local val = 0
+                    android.jni:context(vm, function(j)
+                        local e = j.env[0]
+                        local use_sig, use_act = sig, pass_act
+                        local m = use_sig and e.GetMethodID and e.GetMethodID(j.env, cls, name, use_sig) or nil
+                        if clearPendingException(j) then m = nil end
+                        if not m and e.GetMethodID then
+                            m = e.GetMethodID(j.env, cls, name, "(Landroid/app/Activity;)I")
+                            if not clearPendingException(j) and m then
+                                use_act = true
+                            else
+                                m = e.GetMethodID(j.env, cls, name, "()I")
+                                if not clearPendingException(j) and m then use_act = false else m = nil end
+                            end
+                        end
+                        if m then
+                            if use_act then
+                                val = tonumber(e.CallIntMethod(j.env, gref, m, activity_clazz)) or 0
+                            else
+                                val = tonumber(e.CallIntMethod(j.env, gref, m)) or 0
+                            end
+                            if clearPendingException(j) then val = 0 end
+                        end
+                    end)
+                    return val
                 end
             end
 
@@ -309,10 +592,11 @@ local function createAndroidJniController(class_key)
             local max_b = callInt("getMaxBrightness", 255)
             local min_w = callInt("getMinWarmth", 0)
             local max_w = callInt("getMaxWarmth", 255)
-            local has_w = callBool("hasWarmth", class_key == "onyx_warmth" or max_w > min_w)
+            local has_w = callBool("hasWarmth", class_key ~= "onyx_sdk" or max_w > min_w)
+            local get_b = makeIntGetter("getBrightness")
             local set_b = makeIntSetter("setBrightness")
+            local get_w = makeIntGetter("getWarmth")
             local set_w = makeIntSetter("setWarmth")
-            local activity = android.app.activity
 
             result_ctrl = {
                 name = class_key,
@@ -321,72 +605,61 @@ local function createAndroidJniController(class_key)
                 min_warmth = min_w,
                 max_warmth = (max_w > min_w) and max_w or 255,
                 hasWarmth = function() return has_w end,
-                getBrightness = function()
-                    local v = nil
-                    android.jni:context(vm, function(j)
-                        local m = j:getMethodID(cls, "getBrightness", "(Landroid/app/Activity;)I")
-                        if m then
-                            v = tonumber(j.env[0].CallIntMethod(j.env, gref, m, activity))
-                            return
-                        end
-                        local m0 = j:getMethodID(cls, "getBrightness", "()I")
-                        if m0 then
-                            v = tonumber(j.env[0].CallIntMethod(j.env, gref, m0))
-                        end
-                    end)
-                    return v or 0
-                end,
-                setBrightness = function(_self, hw_val)
-                    set_b(activity, round(hw_val))
-                end,
-                getWarmth = function()
-                    local v = nil
-                    android.jni:context(vm, function(j)
-                        local m = j:getMethodID(cls, "getWarmth", "(Landroid/app/Activity;)I")
-                        if m then
-                            v = tonumber(j.env[0].CallIntMethod(j.env, gref, m, activity))
-                            return
-                        end
-                        local m0 = j:getMethodID(cls, "getWarmth", "()I")
-                        if m0 then
-                            v = tonumber(j.env[0].CallIntMethod(j.env, gref, m0))
-                        end
-                    end)
-                    return v or 0
-                end,
-                setWarmth = function(_self, hw_val)
-                    set_w(activity, round(hw_val))
-                end,
+                getBrightness = function() return get_b() end,
+                setBrightness = function(_self, hw_val) set_b(hw_val) end,
+                getWarmth = function() return get_w() end,
+                setWarmth = function(_self, hw_val) set_w(hw_val) end,
             }
         end)
         return result_ctrl, result_err
     end)
 
     if not ok_ctx then
+        logger.warn("orbitreader: onyx jni error for", class_key, ":", ctrl_or_err)
         return nil, tostring(ctrl_or_err)
     end
     if not ctrl_or_err then
+        logger.warn("orbitreader: onyx jni probe failed for", class_key, ":", err_out)
         return nil, tostring(err_out or "onyx jni probe failed")
     end
     return ctrl_or_err, nil
+end
+
+local function probeDeviceControllerFallback()
+    local ok_a, is_android = pcall(function() return Device.isAndroid and Device:isAndroid() == true end)
+    if not (ok_a and is_android) then return nil, "not android" end
+    local ok_req, android = pcall(require, "android")
+    if not (ok_req and type(android) == "table" and android.jni and android.app and android.app.activity) then
+        return nil, "android jni unavailable"
+    end
+    local ctrl, err
+    local ok_ctx = pcall(function()
+        android.jni:context(android.app.activity.vm, function(jni)
+            ctrl, err = createDeviceControllerFallback(jni, android.app.activity.vm, android)
+        end)
+    end)
+    if not ok_ctx then return nil, "device controller fallback failed" end
+    return ctrl, err
 end
 
 local function probeOnyxController(class_key)
     if OrbitFrontlight._jni_bridge then
         local ok, ctrl, err = pcall(OrbitFrontlight._jni_bridge, class_key)
         if ok and type(ctrl) == "table" then return ctrl, nil end
-        local msg = tostring(ok and err or ctrl or "jni error")
-        return nil, isHiddenApiError(msg) and HIDDEN_API_HINT or msg
+        local raw_msg = tostring(ok and err or ctrl or "jni error")
+        logger.warn("orbitreader: onyx jni bridge failed for", class_key, ":", raw_msg)
+        return nil, isHiddenApiError(raw_msg) and HIDDEN_API_HINT or nil
     end
     if jni_cache[class_key] then
         return jni_cache[class_key].ctrl, jni_cache[class_key].err
     end
     local ctrl, err = createAndroidJniController(class_key)
-    if not ctrl and isHiddenApiError(err) then
-        err = HIDDEN_API_HINT
+    local ui_hint = nil
+    if not ctrl then
+        if isHiddenApiError(err) then ui_hint = HIDDEN_API_HINT end
     end
-    jni_cache[class_key] = { ctrl = ctrl, err = err }
-    return ctrl, err
+    jni_cache[class_key] = { ctrl = ctrl, err = ui_hint }
+    return ctrl, ui_hint
 end
 
 function OrbitFrontlight._clearCache()
@@ -420,9 +693,9 @@ local function resolveDriver(plugin)
         return { mode = "powerd", b_kind = "powerd", powerd = pd, w_kind = pd_w and "powerd" or nil }
     end
 
-    if mode == "onyx_sdk" or mode == "onyx_warmth" then
-        local ctrl, err = probeOnyxController(mode)
-        if not ctrl then return { mode = mode, hint = err } end
+    if mode == "onyx_color" or mode == "onyx_sdk" or mode == "onyx_warmth" then
+        local ctrl, hint = probeOnyxController(mode)
+        if not ctrl then return { mode = mode, hint = hint } end
         local has_w = false
         if type(ctrl.hasWarmth) == "function" then
             local ok_w, hw = pcall(ctrl.hasWarmth, ctrl)
@@ -433,40 +706,58 @@ local function resolveDriver(plugin)
         return { mode = mode, b_kind = "onyx", onyx = ctrl, w_kind = has_w and "onyx" or nil }
     end
 
-    -- "auto": prefer native PowerD; on Onyx Android fall back safely via JNI.
+    -- "auto": prefer native PowerD; on Onyx Android when PowerD lacks frontlight
+    -- OR warmth (GenericController fallback), probe OnyxColorController ->
+    -- OnyxWarmthController -> OnyxSdkLightsController -> DeviceController, and
+    -- unify both Brightness and Warmth through the matched Onyx controller.
     local pd, pd_w = probePowerD()
     local hint = nil
     local onyx_ctrl = nil
     local onyx_w = false
     if (not pd or not pd_w) and isOnyxAndroid() then
-        local c, err = probeOnyxController("onyx_sdk")
-        if not c then
-            local c2, err2 = probeOnyxController("onyx_warmth")
-            c, err = c2, err2 or err
-        end
-        if c then
-            onyx_ctrl = c
-            if type(c.hasWarmth) == "function" then
-                local ok_w, hw = pcall(c.hasWarmth, c)
-                onyx_w = ok_w and hw == true
-            else
-                onyx_w = (c.max_warmth or 255) > (c.min_warmth or 0)
+        for _i, key in ipairs(ONYX_AUTO_ORDER) do
+            local c, h = probeOnyxController(key)
+            if c then
+                onyx_ctrl = c
+                if type(c.hasWarmth) == "function" then
+                    local ok_w, hw = pcall(c.hasWarmth, c)
+                    onyx_w = ok_w and hw == true
+                else
+                    onyx_w = (c.max_warmth or 255) > (c.min_warmth or 0)
+                end
+                break
+            elseif h then
+                hint = h
             end
-        else
-            hint = err
+        end
+        if not onyx_ctrl and not OrbitFrontlight._jni_bridge then
+            local fb = probeDeviceControllerFallback()
+            if fb then
+                onyx_ctrl = fb
+                onyx_w = fb.hasWarmth()
+            end
         end
     end
 
-    local b_kind = pd and "powerd" or (onyx_ctrl and "onyx" or nil)
-    local w_kind = pd_w and "powerd" or (onyx_w and "onyx" or nil)
+    if onyx_ctrl and (not pd or (not pd_w and onyx_w)) then
+        -- Unify both Brightness and Warmth onto the Onyx controller so cold/warm channels stay synced.
+        return {
+            mode = onyx_ctrl.name or "onyx_color",
+            b_kind = "onyx",
+            onyx = onyx_ctrl,
+            w_kind = onyx_w and "onyx" or nil,
+        }
+    end
+
+    local b_kind = pd and "powerd" or nil
+    local w_kind = pd_w and "powerd" or nil
     if not b_kind then
         return { mode = "auto", hint = hint }
     end
     return {
-        mode = (b_kind == "onyx" and onyx_ctrl and onyx_ctrl.name) or "powerd",
+        mode = "powerd",
         b_kind = b_kind,
         powerd = pd,
-        onyx = onyx_ctrl,
         w_kind = w_kind,
         hint = (not w_kind) and hint or nil,
     }
@@ -624,6 +915,10 @@ end
 function OrbitFrontlight.pctFromTrackPos(track_wgt, x)
     local d = track_wgt and track_wgt.dimen
     if not (d and d.w and d.w > 0 and type(x) == "number") then return nil end
+    local r = tonumber(track_wgt.knob_outer_r) or 0
+    if r > 0 and d.w > 2 * r then
+        return clampPct((x - (d.x + r)) / (d.w - 2 * r) * 100)
+    end
     return clampPct((x - d.x) / d.w * 100)
 end
 
@@ -705,7 +1000,7 @@ function OrbitFrontlight.buildInlineCard(ui, plugin, width, p, hits, tracks, opt
         end
     end
 
-    if st.hint and st.hint ~= "" then
+    if st.hint and st.hint ~= "" and not tostring(st.hint):find("%.lua:", 1, false) then
         table.insert(rows, VerticalSpan:new{ width = px(8) })
         table.insert(rows, Theme.text(st.hint, { s = 11, col = p.muted, max_w = inner }))
     end

@@ -594,6 +594,58 @@ function SysMenu:freeCard()
     self.card = nil
 end
 
+function SysMenu:_renderPillGrid(entries, inner_w, hits)
+    local p = self.palette
+    local gap = px(8)
+    local col_w = math.floor((inner_w - gap) / 2)
+    local rows = {}
+    local i = 1
+    while i <= #entries do
+        local left = entries[i]
+        local right = entries[i + 1]
+        local row_widgets = {}
+        local function makePill(entry, pw)
+            local is_toggle = (entry.checkable == true)
+            local is_active = is_toggle and (entry.checked == true)
+            local action
+            if entry.kind == "curated" then
+                action = { kind = "curated", label = entry.label, run = entry.run }
+            elseif entry.kind == "sys_item" then
+                action = { kind = "sys_item", item = entry.item }
+            elseif entry.kind == "sys_tab" then
+                action = { kind = "sys_tab", tab = entry.tab }
+            end
+            return Theme.pill{
+                palette = p,
+                hits = hits,
+                h = 40,
+                w = pw,
+                s = 12,
+                pad_x = 10,
+                icon = entry.icon,
+                icon_size = 16,
+                label = entry.label,
+                active = is_active,
+                enabled = (entry.kind ~= "sys_item") or isItemEnabled(entry.item),
+                action = action,
+            }
+        end
+        if right then
+            table.insert(row_widgets, makePill(left, col_w))
+            table.insert(row_widgets, HorizontalSpan:new{ width = gap })
+            table.insert(row_widgets, makePill(right, inner_w - col_w - gap))
+        else
+            table.insert(row_widgets, makePill(left, inner_w))
+        end
+        if #rows > 0 then
+            table.insert(rows, VerticalSpan:new{ width = gap })
+        end
+        table.insert(rows, hgroup(row_widgets, "center"))
+        i = i + 2
+    end
+    return vgroup(rows, "left")
+end
+
 function SysMenu:_renderRow(entry, is_raw_item, row_w, row_h, hits)
     local p = self.palette
     local icon, label, value, checkable, checked, is_radio, enabled, has_sub, has_check_cb
@@ -813,6 +865,53 @@ function SysMenu:build()
     }
     local chrome_h = 2 * pad_v + v_borders + header:getSize().h + gap + tabs:getSize().h + gap
 
+    -- BookOrbit action pill bar (visible across tabs right below the segmented bar).
+    local bo_avail = self.plugin and self.plugin.Bridge and self.plugin.Bridge.available and self.plugin.Bridge.available(ui)
+    local bo_bar = nil
+    if bo_avail then
+        local bgap = px(8)
+        local has_sync = self.plugin.Bridge.syncBook ~= nil
+        local cols = has_sync and 3 or 2
+        local bw = math.floor((inner - (cols - 1) * bgap) / cols)
+        local bo_items = {
+            Theme.pill{
+                palette = p, hits = self.hits, h = 36, w = bw, s = 12, pad_x = 8,
+                icon = "orbit.arrow-left", icon_size = 15, label = _("BookOrbit"),
+                action = { kind = "bo_dashboard" },
+            },
+            HorizontalSpan:new{ width = bgap },
+            Theme.pill{
+                palette = p, hits = self.hits, h = 36,
+                w = has_sync and bw or (inner - bw - bgap),
+                s = 12, pad_x = 8,
+                icon = "orbit.book", icon_size = 15, label = _("This book"),
+                action = { kind = "bo_thisbook" },
+            },
+        }
+        if has_sync then
+            table.insert(bo_items, HorizontalSpan:new{ width = bgap })
+            table.insert(bo_items, Theme.pill{
+                palette = p, hits = self.hits, h = 36,
+                w = inner - 2 * bw - 2 * bgap,
+                s = 12, pad_x = 8,
+                icon = "orbit.sync", icon_size = 15, label = _("Sync"),
+                action = { kind = "bo_sync" },
+            })
+        end
+        bo_bar = hgroup(bo_items, "center")
+    elseif self.plugin and self.plugin.Bridge then
+        bo_bar = Theme.pill{
+            palette = p, hits = self.hits, h = 36, w = inner, s = 12, pad_x = 12,
+            icon = "orbit.arrow-left", icon_size = 15, label = _("BookOrbit"),
+            action = { kind = "bo_dashboard" },
+        }
+    end
+    if bo_bar then
+        table.insert(parts, VerticalSpan:new{ width = px(8) })
+        table.insert(parts, bo_bar)
+        chrome_h = chrome_h + bo_bar:getSize().h + px(8)
+    end
+
     -- Inline BookOrbit Frontlight & Warmth sliders at top of Device tab.
     if self.active_tab == 2 then
         local Fl = frontlightMod()
@@ -876,26 +975,27 @@ function SysMenu:build()
     local body
     if #rows == 0 then
         body = OrbitList.buildEmpty(_("No items"), nil, inner, p)
+    elseif not is_raw and (self.active_tab == 1 or self.active_tab == 2) then
+        -- Compact 2-column BookOrbit pill grid (zero square checkboxes).
+        body = self:_renderPillGrid(rows, inner, self.hits)
     else
         local first, last = OrbitList.pageRange(self.plan, self.page)
         local has_icons = not is_raw
         local can_split = (self.active_tab == 3 and #self.nav_stack == 0 and not self.plan.has_pager)
-        local split_h = #rows * row_h + math.max(0, #rows - 2) * div_h + 4 * group_border + px(10)
-        if can_split and split_h <= max_body_h then
-            local tabs_grp, utils_grp = {}, {}
+        if can_split then
+            local tabs_grp, util_entries = {}, {}
             for i = first, last do
-                local w = self:_renderRow(rows[i], false, row_w, row_h, self.hits)
                 if rows[i].kind == "sys_tab" then
-                    table.insert(tabs_grp, w)
+                    table.insert(tabs_grp, self:_renderRow(rows[i], false, row_w, row_h, self.hits))
                 else
-                    table.insert(utils_grp, w)
+                    table.insert(util_entries, rows[i])
                 end
             end
-            if #tabs_grp > 0 and #utils_grp > 0 then
+            if #tabs_grp > 0 and #util_entries > 0 then
                 body = vgroup({
                     self:_wrapGroupCard(inner, tabs_grp, has_icons),
                     VerticalSpan:new{ width = px(10) },
-                    self:_wrapGroupCard(inner, utils_grp, has_icons),
+                    self:_renderPillGrid(util_entries, inner, self.hits),
                 }, "left")
             end
         end
@@ -1078,6 +1178,17 @@ function SysMenu:onTap(_args, ges)
     local a = hit.action
     if a.kind == "close" then
         self:closeMenu()
+    elseif a.kind == "bo_dashboard" then
+        self:closeMenu()
+        if self.plugin and self.plugin.Bridge then self.plugin.Bridge.openDashboard(self.ui) end
+    elseif a.kind == "bo_thisbook" then
+        self:closeMenu()
+        if self.plugin and self.plugin.Bridge then self.plugin.Bridge.openThisBook(self.ui) end
+    elseif a.kind == "bo_sync" then
+        self:closeMenu()
+        if self.plugin and self.plugin.Bridge and self.plugin.Bridge.syncBook then
+            self.plugin.Bridge.syncBook(self.ui)
+        end
     elseif a.kind == "tab" then
         self:switchMenuTab(a.index)
     elseif a.kind == "page" then
@@ -1248,7 +1359,11 @@ function SysMenu:close()
         end
     end
     UIManager:close(self)
-    if self.ui then Theme.dirtyUnder(self.ui, rect) end
+    if UIManager.setDirty then
+        UIManager:setDirty("all", "flashui")
+    elseif self.ui then
+        Theme.dirtyUnder(self.ui, rect)
+    end
 end
 
 function SysMenu:onCloseWidget()

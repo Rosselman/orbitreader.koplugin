@@ -901,6 +901,29 @@ function Theme.paintTrack(bb, x, y, w, h, o)
     else
         Theme.fillRounded(bb, inner_x, inner_y, inner_w, inner_h, o.track or p.track, inner_r)
     end
+    if o.clamp_knob and o.knob then
+        -- Clean clamped slider geometry: thumb outer ring stays strictly inside [x, x+w],
+        -- fill ends seamlessly at the thumb center with zero overlapping rounded seams.
+        local d = math.min(h, o.knob_d or px(18))
+        local ring = math.max(1, px(2))
+        local outer_r = math.ceil(d / 2) + ring
+        local usable_w = math.max(1, w - 2 * outer_r)
+        local cx = x + outer_r + math.floor(frac * usable_w + 0.5)
+        -- Re-paint rail cleanly inside border, then fill straight to thumb center.
+        local fill_col = o.fill or p.fill
+        if frac > 0 then
+            local fill_end = clamp(cx, inner_x, inner_x + inner_w)
+            local fw = fill_end - inner_x
+            if fw > 0 then
+                Theme.fillRounded(bb, inner_x, inner_y, fw, inner_h, fill_col, math.min(inner_r, math.floor(fw / 2)))
+            end
+        end
+        local kx = cx - math.floor(d / 2)
+        local ky = y + math.floor((h - d) / 2)
+        Theme.fillRounded(bb, kx - ring, ky - ring, d + 2 * ring, d + 2 * ring, o.knob_ring or INK.white, math.floor(d / 2) + ring)
+        Theme.fillRounded(bb, kx, ky, d, d, o.knob_col or INK.black, math.floor(d / 2))
+        return
+    end
     local fw = math.floor(frac * inner_w + 0.5)
     if fw > 0 then
         if not o.flat then
@@ -975,9 +998,12 @@ end
 function Theme.sliderRow(o)
     local p = o.palette or Theme.palette()
     local w = o.w or px(320)
-    local gap = px(8)
+    local gap = px(11)
     local btn_h = 34
     local btn_w = px(38)
+    local knob_d = px(18)
+    local knob_ring = math.max(1, px(2))
+    local knob_outer_r = math.ceil(knob_d / 2) + knob_ring
 
     local lbl = Theme.text(o.label or "", { s = 14, b = true, col = p.fg })
     local val = Theme.text(o.value_text or "0%", { s = 13, b = true, col = p.muted })
@@ -1012,10 +1038,12 @@ function Theme.sliderRow(o)
         frac = clamp(tonumber(o.frac) or 0, 0, 1),
         palette = p,
         knob = true,
-        knob_d = px(18),
+        clamp_knob = true,
+        knob_d = knob_d,
         knob_col = Theme.isColor() and p.accent or INK.black,
         knob_ring = INK.white,
     }
+    track_wgt.knob_outer_r = knob_outer_r
     if o.tracks and o.kind then
         o.tracks[o.kind] = track_wgt
     end
